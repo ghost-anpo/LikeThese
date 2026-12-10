@@ -606,3 +606,7 @@ WSL 会在 `.runtime/cache/vision` 中把输入只读转换为最长边 1600 像
 ## 模型协作
 
 开发分工、能力评估和用户确认的历史归属见 [模型协作记录](docs/model-collaboration.md)。后续模型提交须遵循 [协作与 Git 身份规则](AGENTS.md)。
+
+## 许可证
+
+MIT，见 [LICENSE](LICENSE)。
