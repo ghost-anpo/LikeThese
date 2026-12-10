@@ -1,0 +1,28 @@
+{
+  "schemaVersion": 1,
+  "determinismPolicy": {
+    "revisionPinning": "full_commit_sha",
+    "decoding": {
+      "doSample": false,
+      "numBeams": 1
+    },
+    "structuredOutput": "fixed_json_schema",
+    "note": "GPU runtime and driver versions are recorded because cross-runtime bitwise identity is not assumed."
+  },
+  "models": [
+    {
+      "key": "qwen3guard-gen-4b",
+      "role": "text_safety_semantics",
+      "id": "Qwen/Qwen3Guard-Gen-4B",
+      "revision": "6ec42827da0c1ff11e7a49dc269d2e810d27e108",
+      "localDirectory": "~/.local/share/image-library/models/qwen3guard-gen-4b/6ec42827da0c1ff11e7a49dc269d2e810d27e108"
+    },
+    {
+      "key": "qwen3-4b-instruct-2507",
+      "role": "text_privacy_semantics",
+      "id": "Qwen/Qwen3-4B-Instruct-2507",
+      "revision": "cdbee75f17c01a7cc42f958dc650907174af0554",
+      "localDirectory": "~/.local/share/image-library/models/qwen3-4b-instruct-2507/cdbee75f17c01a7cc42f958dc650907174af0554"
+    }
+  ]
+}

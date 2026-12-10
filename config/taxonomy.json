@@ -1,0 +1,16 @@
+{
+  "contentType": ["photo", "artwork", "screenshot", "document", "mixed", "unknown"],
+  "captureType": ["camera", "screenshot", "scan", "standalone", "mixed", "unknown"],
+  "visualMedium": ["photograph", "illustration", "painting", "manga", "3d_render", "text_graphic", "document", "mixed", "unknown"],
+  "artworkPresence": ["dominant", "embedded", "absent", "unknown"],
+  "purposeTags": ["meme", "social_post", "app_ui", "chat", "poster", "wallpaper", "ordinary", "unknown"],
+  "subjectTags": ["person", "animal", "food", "landscape", "object", "vehicle", "architecture", "document_text", "text_heavy", "other"],
+  "sceneTags": ["indoor", "outdoor", "travel", "city", "nature", "event", "meal", "selfie", "group_photo", "home", "workplace", "classroom", "store", "transport", "night", "other", "unknown"],
+  "documentTags": ["identity_card", "passport", "driver_license", "receipt", "invoice", "ticket", "certificate", "form", "handwritten_note", "whiteboard", "book_page", "slide", "shipping_label", "medical_record", "menu", "other", "none"],
+  "uiTags": ["chat_ui", "social_media", "shopping", "payment", "map", "settings", "game", "article", "email", "video", "photo_gallery", "code", "login", "other", "none"],
+  "privacySignals": ["face", "address", "phone_number", "email_address", "account_identifier", "qr_code", "barcode", "credential", "signature", "location", "license_plate", "medical_information", "none"],
+  "qualityTags": ["blurred", "dark", "overexposed", "low_resolution", "cropped", "collage", "watermark", "rotated", "screenshot_compressed", "clear", "other"],
+  "artworkTags": ["anime", "manga", "painting", "3d", "pixel_art", "sketch", "concept_art", "graphic_design", "photorealistic", "other", "none"],
+  "sensitivity": ["normal", "personal_private", "identity_document", "financial", "conversation", "adult", "unknown"],
+  "realPerson": ["none", "present", "uncertain"]
+}

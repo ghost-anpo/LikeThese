@@ -1,0 +1,1325 @@
+<!doctype html>
+<html lang="zh-CN">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width,initial-scale=1">
+  <title>个人相册 · 本地图库控制台</title>
+  <link rel="stylesheet" href="styles.css?v=35">
+</head>
+<body class="privacy-blur-on">
+<div class="app-shell">
+  <aside class="sidebar" aria-label="主导航与图库概况">
+    <div class="sidebar-brand">
+      <span class="brand-mark" aria-hidden="true">
+        <svg viewBox="0 0 24 24" width="20" height="20" fill="none" stroke="currentColor" stroke-width="1.6" stroke-linecap="round" stroke-linejoin="round"><rect x="3" y="4" width="18" height="16" rx="2"/><circle cx="8.5" cy="9.5" r="1.5"/><path d="M4 17l5-5 4 4 3-3 4 4"/></svg>
+      </span>
+      <div class="brand-text">
+        <span class="brand-title">个人相册</span>
+        <span id="library-name" class="library-name">正在连接…</span>
+      </div>
+      <button id="sidebar-menu-toggle" class="sidebar-menu-toggle quiet" type="button" aria-expanded="false" aria-controls="sidebar-nav" aria-label="展开导航">导航</button>
+    </div>
+
+    <div id="sidebar-nav" class="sidebar-nav">
+    <div class="sidebar-quick-bar">
+      <button id="command-open" class="command-trigger" type="button" title="打开命令面板 (Ctrl+K)">
+        <svg viewBox="0 0 24 24" width="15" height="15" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><circle cx="11" cy="11" r="7"/><path d="M20 20l-3.5-3.5"/></svg>
+        <span>快速搜索</span>
+        <kbd>Ctrl K</kbd>
+      </button>
+    </div>
+    <nav class="main-nav" aria-label="浏览相册">
+      <button class="nav-button active" data-view="gallery" type="button">
+        <svg viewBox="0 0 24 24" width="18" height="18" fill="none" stroke="currentColor" stroke-width="1.6" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><rect x="3" y="4" width="18" height="16" rx="2"/><circle cx="8.5" cy="9.5" r="1.5"/><path d="M4 17l5-5 4 4 3-3 4 4"/></svg>
+        <span>图库</span>
+      </button>
+      <button class="nav-button" data-view="albums" type="button">
+        <svg viewBox="0 0 24 24" width="18" height="18" fill="none" stroke="currentColor" stroke-width="1.6" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><rect x="3" y="3" width="8" height="8" rx="1.5"/><rect x="13" y="3" width="8" height="8" rx="1.5"/><rect x="3" y="13" width="8" height="8" rx="1.5"/><rect x="13" y="13" width="8" height="8" rx="1.5"/></svg>
+        <span>分类相册</span>
+      </button>
+      <button class="nav-button" data-view="people" type="button">
+        <svg viewBox="0 0 24 24" width="18" height="18" fill="none" stroke="currentColor" stroke-width="1.6" stroke-linecap="round" aria-hidden="true"><circle cx="10" cy="8" r="3"/><path d="M4 19v-2a4 4 0 0 1 4-4h4a4 4 0 0 1 4 4v2m2-14a3 3 0 0 1 0 6m1 3a4 4 0 0 1 2 3v2"/></svg>
+        <span>人物</span>
+      </button>
+      <button class="nav-button" data-view="review" type="button">
+        <svg viewBox="0 0 24 24" width="18" height="18" fill="none" stroke="currentColor" stroke-width="1.6" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M20 6L9 17l-5-5"/></svg>
+        <span>人工审核</span>
+      </button>
+    </nav>
+
+    <details class="sidebar-overview sidebar-tools">
+      <summary>维护与工具</summary>
+      <nav class="main-nav" aria-label="维护与工具">
+        <button class="nav-button" data-view="insights" type="button">
+          <svg viewBox="0 0 24 24" width="18" height="18" fill="none" stroke="currentColor" stroke-width="1.6" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M3 3v18h18"/><path d="M7 15v2"/><path d="M11 11v6"/><path d="M15 7v10"/><path d="M19 12v5"/></svg>
+          <span>概览与去重</span>
+        </button>
+        <button class="nav-button" data-view="output" type="button">
+          <svg viewBox="0 0 24 24" width="18" height="18" fill="none" stroke="currentColor" stroke-width="1.6" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M12 3v12"/><path d="M7 10l5 5 5-5"/><path d="M5 21h14"/></svg>
+          <span>输出</span>
+        </button>
+        <button class="nav-button" data-view="tasks" type="button">
+          <svg viewBox="0 0 24 24" width="18" height="18" fill="none" stroke="currentColor" stroke-width="1.6" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><circle cx="12" cy="12" r="9"/><path d="M10 8l6 4-6 4z"/></svg>
+          <span>任务</span>
+        </button>
+        <button class="nav-button" data-view="archive" type="button">
+          <svg viewBox="0 0 24 24" width="18" height="18" fill="none" stroke="currentColor" stroke-width="1.6" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M4 8h16v12H4zM3 4h18v4H3zM10 12h4"/></svg>
+          <span>归档</span>
+        </button>
+      </nav>
+    </details>
+
+    <details class="sidebar-overview" id="sidebar-overview">
+      <summary>图库概况</summary>
+      <div class="overview" aria-label="图库概况">
+        <button class="metric metric-primary" data-gallery-classification="uncategorized" type="button"><strong id="metric-uncategorized">0</strong><span>未分类</span></button>
+        <button class="metric metric-primary" data-gallery-classification="categorized" type="button"><strong id="metric-categorized">0</strong><span>已分类</span></button>
+        <button class="metric active" data-gallery-classification="all" type="button"><strong id="metric-unique">0</strong><span>全部内容</span></button>
+        <button class="metric" data-gallery-status="pending" type="button"><strong id="metric-pending">0</strong><span>模型待分析</span></button>
+        <button class="metric" data-gallery-status="error" type="button"><strong id="metric-error">0</strong><span>模型错误</span></button>
+        <button class="metric" data-open-review="true" type="button"><strong id="metric-review">0</strong><span>待复核</span></button>
+        <div class="overview-note"><span id="metric-paths">0</span> 条活动路径 · 原图只读</div>
+      </div>
+    </details>
+
+    <nav class="sidebar-foot" aria-label="主题与服务">
+      <div class="theme-switcher" role="group" aria-label="外观主题">
+        <button type="button" data-theme-choice="graphite" aria-pressed="true" title="石墨暗黑">石墨</button>
+        <button type="button" data-theme-choice="midnight" aria-pressed="false" title="午夜深蓝">午夜</button>
+        <button type="button" data-theme-choice="paper" aria-pressed="false" title="暖纸浅色">浅色</button>
+      </div>
+      <button id="help-open" class="side-button" type="button">
+        <svg viewBox="0 0 24 24" width="18" height="18" fill="none" stroke="currentColor" stroke-width="1.6" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><circle cx="12" cy="12" r="9"/><path d="M9.5 9a2.5 2.5 0 1 1 3.6 2.2c-.8.5-1.1 1-1.1 1.9"/><circle cx="12" cy="17.2" r=".7" fill="currentColor" stroke="none"/></svg>
+        <span>快捷键与说明</span>
+      </button>
+      <details class="service-menu">
+        <summary class="side-button">
+          <svg viewBox="0 0 24 24" width="18" height="18" fill="none" stroke="currentColor" stroke-width="1.6" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><circle cx="12" cy="5" r="1.3" fill="currentColor" stroke="none"/><circle cx="12" cy="12" r="1.3" fill="currentColor" stroke="none"/><circle cx="12" cy="19" r="1.3" fill="currentColor" stroke="none"/></svg>
+          <span>服务</span>
+        </summary>
+        <div class="service-menu-panel">
+          <p class="service-note">本机 127.0.0.1 单用户控制台，原图只读，不开放外网访问。</p>
+          <button id="shutdown" class="side-button danger" type="button">关闭本地服务</button>
+        </div>
+      </details>
+    </nav>
+    </div>
+  </aside>
+
+  <div class="app-main">
+    <header class="privacy-bar" aria-label="空间与隐私">
+      <div id="space-switch" class="space-switch" role="group" aria-label="图库空间">
+        <button type="button" data-space="sfw" aria-pressed="true">常规</button>
+        <button type="button" data-space="nsfw" aria-pressed="false">私密</button>
+        <button type="button" data-space="all" aria-pressed="false">全部</button>
+      </div>
+      <button id="privacy-blur-toggle" class="privacy-toggle" type="button" aria-pressed="true" title="遮挡敏感画面与文字，点击单张可临时查看 (快捷键 P)">
+        <svg viewBox="0 0 24 24" width="18" height="18" fill="none" stroke="currentColor" stroke-width="1.6" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M17.94 17.94A10.94 10.94 0 0 1 12 20c-7 0-11-8-11-8a21.8 21.8 0 0 1 5.06-5.94"/><path d="M9.9 4.24A9.12 9.12 0 0 1 12 4c7 0 11 8 11 8a21.8 21.8 0 0 1-2.16 3.19"/><path d="M14.12 14.12a3 3 0 1 1-4.24-4.24"/><path d="M1 1l22 22"/></svg>
+        <span>隐私遮挡</span>
+        <span id="privacy-blur-badge" class="side-badge">开</span>
+      </button>
+    </header>
+    <main>
+      <section id="gallery-view" class="view active-view">
+        <header class="view-head">
+          <div>
+            <h2 id="gallery-title" class="view-title">全部内容</h2>
+            <p id="gallery-count" class="view-sub">正在读取…</p>
+          </div>
+          <div class="view-head-actions">
+            <div class="scope-switch" role="group" aria-label="分类范围">
+              <button type="button" data-gallery-scope="all" aria-pressed="true">全部</button>
+              <button type="button" data-gallery-scope="uncategorized" aria-pressed="false">待整理</button>
+              <button type="button" data-gallery-scope="categorized" aria-pressed="false">已确认</button>
+            </div>
+            <button id="gallery-refresh" class="quiet" type="button">刷新</button>
+          </div>
+        </header>
+
+        <div class="toolbar gallery-controls" role="search">
+          <div class="browse-switch" role="group" aria-label="浏览方式">
+            <button type="button" data-browse="grid" aria-pressed="true">网格</button>
+            <button type="button" data-browse="timeline" aria-pressed="false">时间</button>
+            <button type="button" data-browse="list" aria-pressed="false">清单</button>
+          </div>
+          <div class="search-combo">
+            <div class="search-mode-switch" role="group" aria-label="搜索模式">
+              <button id="search-mode-keyword" class="active" type="button" aria-pressed="true" title="按路径、摘要、标签、备注和年份做空格多词匹配">关键词</button>
+              <button id="search-mode-semantic" type="button" aria-pressed="false" title="描述图片或视频的画面，也可以输入截图里的文字">画面和文字</button>
+            </div>
+            <input id="gallery-search" type="search" aria-label="搜索路径、摘要或标签" placeholder="搜索路径、摘要、标签、备注或年份（支持空格多词，如：截图 2025）">
+            <button id="gallery-save-smart" class="quiet" type="button" hidden title="将当前语义搜索保存为永久智能主题">存为智能主题</button>
+          </div>
+          <select id="gallery-sort" aria-label="排序">
+            <option value="relevance" hidden disabled>搜索相关度</option>
+            <option value="taken_desc">最新拍摄</option><option value="taken_asc">最早拍摄</option>
+            <option value="mtime_desc">最近修改</option><option value="size_desc">文件从大到小</option>
+            <option value="aesthetic_desc">美感从高到低</option>
+            <option value="sharpness-asc">最模糊优先</option>
+            <option value="path-asc">文件名正序</option><option value="path-desc">文件名倒序</option>
+            <option value="content-desc">内容分数高到低</option>
+            <option value="sensitivity-desc">敏感分数高到低</option>
+          </select>
+          <button id="gallery-select-toggle" class="quiet" type="button" aria-pressed="false">选择</button>
+          <button id="gallery-more-toggle" class="quiet" type="button" aria-expanded="false" aria-controls="gallery-advanced">筛选 <span id="gallery-filter-count" class="filter-count" hidden></span></button>
+        </div>
+        <div class="gallery-context">
+          <div class="gallery-context-main">
+            <span id="gallery-browse-count" aria-live="polite"></span>
+        <div class="active-filters" id="gallery-active-filters" hidden>
+          <span id="gallery-filter-chips" class="chips"></span>
+          <button id="gallery-clear-filters" class="quiet" type="button">清除全部</button>
+        </div>
+
+          </div>
+          <div id="gallery-grid-options" class="gallery-context-options">
+          <div class="density-switch" role="group" aria-label="缩略图大小">
+            <button type="button" data-thumb-density="small" aria-pressed="false" title="小缩略图">小</button>
+            <button type="button" data-thumb-density="medium" aria-pressed="true" title="中缩略图">中</button>
+            <button type="button" data-thumb-density="large" aria-pressed="false" title="大缩略图">大</button>
+          </div>
+          <div class="density-switch grid-fit-switch" role="group" aria-label="网格画面适应">
+            <button type="button" data-grid-fit="contain" aria-pressed="false">完整</button>
+            <button type="button" data-grid-fit="cover" aria-pressed="true">裁切</button>
+          </div>
+          </div>
+          <div id="gallery-pager" class="gallery-context-options" hidden>
+            <button id="gallery-previous" class="quiet" type="button">上一批</button>
+            <input id="gallery-page-number" type="number" min="1" value="1" aria-label="跳到第几批">
+            <button id="gallery-next" class="quiet" type="button">下一批</button>
+            <select id="gallery-page-size" aria-label="每批条数">
+              <option value="60">每批 60 项</option>
+              <option value="120">每批 120 项</option>
+              <option value="200">每批 200 项</option>
+            </select>
+          </div>
+          <div id="gallery-timeline-options" class="gallery-context-options" hidden>
+            <div class="browse-switch" role="group" aria-label="日期口径">
+              <button type="button" data-time-basis="taken" aria-pressed="true">按拍摄时间</button>
+              <button type="button" data-time-basis="unknown" aria-pressed="false">拍摄日期未知</button>
+              <button type="button" data-time-basis="mtime" aria-pressed="false">按文件修改时间</button>
+            </div>
+            <nav id="gallery-year-links" aria-label="跳到年份"></nav>
+          </div>
+        </div>
+
+        <div id="gallery-hide-hint" class="filter-hint" hidden>
+          <span id="gallery-hide-hint-text">已隐藏未分析内容</span>
+          <button id="gallery-hide-restore" class="quiet" type="button">显示全部</button>
+          <button id="gallery-hide-clear-selection" class="quiet" type="button" hidden>清除所选</button>
+        </div>
+
+        <div class="gallery-advanced" id="gallery-advanced" hidden>
+          <div id="gallery-quick-filters" class="quick-filter-ribbon" role="group" aria-label="快捷类型筛选">
+            <button type="button" class="qf-pill active" data-qf-type="">全部类型</button>
+            <button type="button" class="qf-pill" data-qf-type="photo">照片</button>
+            <button type="button" class="qf-pill" data-qf-type="artwork">绘画</button>
+            <button type="button" class="qf-pill" data-qf-type="screenshot">截图</button>
+            <button type="button" class="qf-pill" data-qf-type="game">游戏</button>
+            <button type="button" class="qf-pill" data-qf-type="meme">Meme</button>
+            <button type="button" class="qf-pill" data-qf-type="document">文档</button>
+            <button id="gallery-qf-camera" class="qf-pill" type="button" aria-pressed="false" title="仅显示自己用相机拍摄的照片（排除 X/QQ/微信等保存图）">仅看相机实拍</button>
+            <button id="gallery-qf-sfw" class="qf-pill qf-sfw" type="button" aria-pressed="false" hidden title="按自动分级查看常规内容">仅看常规</button>
+            <button id="gallery-qf-nsfw" class="qf-pill qf-nsfw" type="button" aria-pressed="false" hidden title="按自动分级查看私密内容">仅看私密</button>
+            <button type="button" class="qf-pill qf-conflict" id="gallery-qf-conflict" aria-pressed="false">仅敏感冲突</button>
+            <span class="qf-sep" aria-hidden="true"></span>
+            <div id="gallery-color-swatches" class="color-swatches" role="group" aria-label="按主色调筛选">
+              <button type="button" class="color-dot" data-qf-color="red" title="红色系" aria-label="红色系"></button>
+              <button type="button" class="color-dot" data-qf-color="orange" title="橙色系" aria-label="橙色系"></button>
+              <button type="button" class="color-dot" data-qf-color="yellow" title="黄色系" aria-label="黄色系"></button>
+              <button type="button" class="color-dot" data-qf-color="green" title="绿色系" aria-label="绿色系"></button>
+              <button type="button" class="color-dot" data-qf-color="cyan" title="青色系" aria-label="青色系"></button>
+              <button type="button" class="color-dot" data-qf-color="blue" title="蓝色系" aria-label="蓝色系"></button>
+              <button type="button" class="color-dot" data-qf-color="purple" title="紫色系" aria-label="紫色系"></button>
+              <button type="button" class="color-dot" data-qf-color="pink" title="粉色系" aria-label="粉色系"></button>
+              <button type="button" class="color-dot" data-qf-color="bw" title="黑白灰" aria-label="黑白灰"></button>
+            </div>
+          </div>
+          <div class="filter-fields filter-fields-inline">
+            <label class="field"><span>拍摄日期</span>
+              <select id="gallery-date" aria-label="按日期浏览" title="按拍摄时间/文件修改时间浏览；缺少拍摄时间单列日期未知"><option value="">全部日期</option></select>
+            </label>
+            <button id="gallery-has-note" class="quiet" type="button" aria-pressed="false" title="只看已写本地记忆备注的内容">有备注</button>
+            <button id="gallery-hide-unanalyzed" class="quiet" type="button" aria-pressed="false" title="仅显示已有有效分析结果的内容；视频等不支持分析的内容始终保留">隐藏未分析</button>
+          </div>
+          <div class="filter-group">
+            <p class="filter-group-title">地点、来源与设备</p>
+            <div class="filter-fields">
+              <label class="field"><span>拍摄地点</span>
+                <select id="gallery-location" aria-label="拍摄地点">
+                  <option value="">全部地点</option>
+                </select>
+              </label>
+              <label class="field"><span>来源应用</span>
+                <select id="gallery-source-app" aria-label="来源应用">
+                  <option value="">全部来源</option>
+                  <option value="相机">相机</option>
+                </select>
+              </label>
+              <label class="field"><span>拍摄设备</span>
+                <select id="gallery-camera" aria-label="拍摄设备">
+                  <option value="">全部设备</option>
+                </select>
+              </label>
+              <label class="field"><span>定位信息</span>
+                <select id="gallery-gps" aria-label="定位信息筛选">
+                  <option value="">全部</option>
+                  <option value="1">含 定位信息</option>
+                  <option value="0">无 定位信息</option>
+                </select>
+              </label>
+              <label class="field"><span>隐私标记</span>
+                <select id="gallery-privacy" aria-label="人工隐私标记">
+                  <option value="">全部隐私标记</option>
+                  <option value="private_self">本人隐私</option>
+                  <option value="nsfw">常规私密</option>
+                  <option value="normal">已确认常规</option>
+                  <option value="unset">自动判断</option>
+                </select>
+              </label>
+              <label class="field"><span>内容安全分级</span>
+                <select id="gallery-nsfw" aria-label="内容安全分级">
+                  <option value="">全部安全分级</option>
+                  <option value="sfw">常规内容</option>
+                  <option value="safe">低敏感</option>
+                  <option value="low">轻度敏感</option>
+                  <option value="nsfw">私密内容</option>
+                  <option value="suggestive">可能含成人内容</option>
+                  <option value="moderate">明确成人内容</option>
+                  <option value="explicit">高度敏感</option>
+                  <option value="nsfw_high">明确成人内容及以上</option>
+                  <option value="unscored">未检测 / 视频</option>
+                </select>
+              </label>
+            </div>
+          </div>
+          <details class="filter-group filter-group-collapsible" id="gallery-advanced-triage">
+            <summary class="filter-group-title">整理与复核筛选（操作端高级）</summary>
+            <div class="filter-fields">
+              <label class="field" id="gallery-album-field"><span>相册</span><select id="gallery-album" aria-label="相册"><option value="">全部相册</option></select></label>
+              <label class="field"><span>整理状态</span>
+                <select id="gallery-classification" aria-label="人工分类范围">
+                  <option value="all">全部（默认）</option>
+                  <option value="uncategorized">待整理</option>
+                  <option value="categorized">已确认</option>
+                </select>
+              </label>
+              <label class="field"><span>内容类型</span>
+                <select id="gallery-type" aria-label="内容类型">
+                  <option value="">全部类型</option><option value="photo">照片</option>
+                  <option value="artwork">绘画</option><option value="screenshot">截图</option>
+                  <option value="game">游戏</option><option value="meme">Meme</option>
+                  <option value="document">文档</option><option value="figure">人体参考</option>
+                  <option value="mixed">混合</option><option value="unknown">未知</option>
+                </select>
+              </label>
+              <label class="field"><span>绘画存在</span>
+                <select id="gallery-artwork-presence" aria-label="绘画存在">
+                  <option value="">全部绘画状态</option><option value="dominant">绘画为主体</option>
+                  <option value="embedded">嵌入绘画</option><option value="absent">未见绘画</option>
+                  <option value="unknown">绘画状态未知</option>
+                </select>
+              </label>
+              <label class="field"><span>人工绘画标记</span>
+                <select id="gallery-manual-artwork" aria-label="人工纯绘画判断">
+                  <option value="">全部人工绘画标记 状态</option>
+                  <option value="unset">尚未人工判断</option>
+                  <option value="artwork">人工确认 artwork</option>
+                  <option value="not_artwork">人工标为非纯绘画</option>
+                </select>
+              </label>
+              <label class="bulk-select"><input id="gallery-conflict" type="checkbox">仅敏感冲突</label>
+              <label class="field"><span>筛选视图</span><select id="gallery-saved-view" aria-label="保存的筛选视图"><option value="">筛选视图…</option></select></label>
+              <button id="gallery-view-save" class="quiet" type="button">保存视图</button>
+              <button id="gallery-view-delete" class="quiet" type="button" disabled>删除所选视图</button>
+            </div>
+          </details>
+          <details class="filter-group filter-group-collapsible" id="gallery-advanced-evidence">
+            <summary class="filter-group-title">模型与证据</summary>
+            <div class="filter-fields">
+              <label class="field"><span>模型状态</span>
+                <select id="gallery-status" aria-label="模型分析状态">
+                  <option value="all">全部模型状态</option><option value="classified">已分析</option>
+                  <option value="pending">待分析</option><option value="error">分析错误</option>
+                  <option value="unsupported">不支持</option>
+                </select>
+              </label>
+              <label class="field"><span>分析模型</span><select id="gallery-model" aria-label="分析模型"><option value="">全部模型</option></select></label>
+              <label class="field"><span>所选模型状态</span>
+                <select id="gallery-model-status" aria-label="所选模型分析状态" disabled>
+                  <option value="all">分析状态：全部</option>
+                  <option value="current">当前版本已分析</option>
+                  <option value="not_run">从未分析</option>
+                  <option value="needs_rerun">模型版本变化，需重跑</option>
+                  <option value="failed">当前版本失败</option>
+                </select>
+              </label>
+              <label class="field field-wide"><span>证据标签</span>
+                <input id="gallery-tag" type="search" list="gallery-tag-options" placeholder="筛选模型标签，例如 wd:rating:explicit">
+                <datalist id="gallery-tag-options"></datalist>
+              </label>
+            </div>
+          </details>
+        </div>
+
+        <div id="gallery-timeline" hidden></div>
+        <div id="gallery-grid" class="gallery-grid"></div>
+        <div id="gallery-empty" class="inline-empty" hidden>当前筛选条件下没有内容。</div>
+        <div id="gallery-more" class="gallery-more" hidden>
+          <button id="gallery-load-more" class="quiet" type="button">加载更多</button>
+        </div>
+        <div id="gallery-bulk-toolbar" class="gallery-bulk-toolbar" aria-label="批量整理与输出" hidden>
+          <span id="gallery-selection-count" class="bulk-count">已选择 0 张</span>
+          <label class="bulk-select bulk-pick"><input id="gallery-select-page" type="checkbox">选择当前结果</label>
+          <button id="gallery-select-all-filter" class="quiet" type="button">选择当前筛选全部</button>
+          <span class="bulk-sep" aria-hidden="true"></span>
+          <select id="gallery-org-category" aria-label="选择大类"><option value="">选择大类…</option></select>
+          <button id="gallery-org-categorize" class="primary" type="button" disabled>分类并完成</button>
+          <button id="gallery-confirm-suggested" class="quiet" type="button" disabled title="按每张图的 AI 建议大类一键确认归类">按建议一键确认</button>
+          <div id="gallery-bulk-privacy" class="privacy-actions" role="group" aria-label="批量设置隐私">
+            <button class="quiet" type="button" data-privacy-action="normal" disabled>确认常规</button>
+            <button class="quiet" type="button" data-privacy-action="nsfw" disabled>常规私密</button>
+            <button class="quiet" type="button" data-privacy-action="private_self" disabled>本人隐私</button>
+            <button class="quiet" type="button" data-privacy-action="clear" disabled>恢复自动</button>
+          </div>
+          <button id="gallery-output-selected" class="quiet" type="button" disabled>输出</button>
+          <button id="gallery-select-clear" class="quiet" type="button">清除选择</button>
+          <details id="gallery-bulk-more" class="bulk-more">
+            <summary class="quiet">更多</summary>
+            <div class="bulk-more-menu">
+              <button id="gallery-org-reopen" class="quiet" type="button" disabled>返回未分类</button>
+              <button id="gallery-accept-artwork-model" class="quiet" type="button" disabled>接受所选模型判断</button>
+              <button id="gallery-set-artwork" class="quiet" type="button" disabled>所选标为纯绘画</button>
+              <button id="gallery-set-not-artwork" class="quiet" type="button" disabled>所选标为非纯绘画</button>
+              <button id="gallery-clear-artwork" class="quiet" type="button" disabled>所选恢复模型判断</button>
+              <span class="bulk-definition">纯绘画指独立绘画作品</span>
+            </div>
+          </details>
+        </div>
+      </section>
+
+      <section id="organize-view" class="view" hidden>
+        <header class="view-head">
+          <div><h2 class="view-title">待整理</h2><p class="view-sub">默认只看待整理；完成或暂缓后会移出当前列表，撤销可恢复</p></div>
+          <div class="info-density" role="group" aria-label="整理卡片信息密度">
+            <button type="button" data-info-density="concise" aria-pressed="false">简洁</button>
+            <button type="button" data-info-density="standard" aria-pressed="true">标准</button>
+            <button type="button" data-info-density="detailed" aria-pressed="false">详细</button>
+          </div>
+        </header>
+        <div class="organize-toolbar" aria-label="整理状态切换">
+          <button class="stat active" data-org-status="pending" type="button"><strong id="org-count-pending">0</strong><span>待整理</span></button>
+          <button class="stat" data-org-status="deferred" type="button"><strong id="org-count-deferred">0</strong><span>暂缓</span></button>
+          <button class="stat" data-org-status="done" type="button"><strong id="org-count-done">0</strong><span>已处理</span></button>
+          <button class="stat" data-org-status="all" type="button"><strong id="org-count-all">0</strong><span>全部</span></button>
+          <div class="organize-filters">
+            <select id="organize-category" aria-label="大类筛选"><option value="">全部大类</option></select>
+            <input id="organize-search" type="search" placeholder="搜索路径或摘要">
+            <button id="organize-refresh" class="quiet" type="button">刷新</button>
+          </div>
+        </div>
+        <div class="gallery-bulk-toolbar" aria-label="批量整理">
+          <label class="bulk-select"><input id="organize-select-page" type="checkbox">选择本页</label>
+          <span id="organize-selection-count">已选择 0 张</span>
+          <select id="organize-category-select" aria-label="选择大类"><option value="">选择大类…</option></select>
+          <button id="organize-categorize" class="quiet" type="button" disabled>放入分类并完成</button>
+          <button id="organize-complete" class="quiet" type="button" disabled>完成</button>
+          <button id="organize-defer" class="quiet" type="button" disabled>稍后处理</button>
+          <button id="organize-reopen" class="quiet" type="button" disabled>返回待整理</button>
+        </div>
+        <div class="section-status"><span id="organize-count">正在读取…</span></div>
+        <div id="organize-grid" class="gallery-grid"></div>
+        <div id="organize-empty" class="inline-empty" hidden>当前状态下没有内容。</div>
+        <div class="gallery-pager">
+          <button id="organize-previous" class="quiet" type="button">上一页</button>
+          <button id="organize-next" class="quiet" type="button">下一页</button>
+        </div>
+      </section>
+
+      <section id="albums-view" class="view" hidden>
+        <header class="view-head">
+          <div>
+            <h2 id="album-title" class="view-title">分类相册</h2>
+            <p id="album-summary" class="view-sub">正在读取…</p>
+          </div>
+          <div class="view-head-actions">
+            <label class="field compact"><span>分类</span><select id="album-category-select" aria-label="分类相册类别"><option value="">全部</option></select></label>
+            <select id="album-date" aria-label="按日期浏览分类相册" title="按拍摄时间浏览分类相册；缺少或无效拍摄时间单列日期未知"><option value="">全部日期</option></select>
+            <button id="album-hide-unanalyzed" class="quiet" type="button" aria-pressed="false" title="仅显示已有有效分析结果的内容；视频等不支持分析的内容始终保留">隐藏未分析</button>
+            <button id="album-refresh" class="quiet" type="button">刷新相册</button>
+          </div>
+        </header>
+        <div id="album-cover-strip" class="album-cover-strip" role="tablist" aria-label="六大分类入口"></div>
+        <section id="smart-collections-section" class="smart-collections-section" aria-label="自定义智能主题">
+          <div class="smart-collections-head">
+            <span class="section-label">智能主题</span>
+            <button id="smart-collection-toggle-form" class="quiet" type="button">+ 新建智能主题</button>
+          </div>
+          <div id="smart-collections-list" class="smart-collections-list"></div>
+          <p id="smart-collection-status" class="muted" role="status"></p>
+          <form id="smart-collection-form" class="smart-collection-form" hidden>
+            <input id="smart-collection-name" type="text" maxlength="48" placeholder="主题名称（如：美食、旅行风景、手办）" required>
+            <input id="smart-collection-query" type="text" maxlength="200" placeholder="描述你想找的图片（如：餐厅料理、甜点）" required>
+            <button class="primary" type="submit">保存主题</button>
+            <button id="smart-collection-cancel" class="quiet" type="button">取消</button>
+          </form>
+        </section>
+        <section id="places-section" class="places-section" aria-label="地点相册" hidden>
+          <div class="smart-collections-head">
+            <span class="eyebrow">地点相册 · 按地区自动归类</span>
+            <span id="places-summary" class="muted"></span>
+          </div>
+          <div id="places-breadcrumb" class="places-breadcrumb"></div>
+          <div id="places-grid" class="places-grid"></div>
+        </section>
+        <section id="events-section" class="places-section" aria-label="旅行与回忆" hidden>
+          <div class="smart-collections-head">
+            <span class="eyebrow">旅行与回忆 · 自动整理片段</span>
+            <span id="events-summary" class="muted"></span>
+          </div>
+          <div id="events-grid" class="places-grid"></div>
+        </section>
+        <p class="view-hint muted">按人工主类或确定性建议组织，包含活动与归档内容，不移动原图。点击卡片进入详情改类或返回待整理。</p>
+        <div id="album-hide-hint" class="filter-hint" hidden>
+          <span id="album-hide-hint-text">已隐藏未分析内容</span>
+          <button id="album-hide-restore" class="quiet" type="button">显示全部</button>
+        </div>
+        <div class="inline-filters">
+          <input id="album-search" type="search" placeholder="搜索分类相册内的路径或摘要">
+          <span id="album-view-title" class="muted"></span>
+        </div>
+        <div id="album-grid" class="gallery-grid"></div>
+        <div id="album-empty" class="inline-empty" hidden>该类暂时没有内容。</div>
+        <div class="gallery-pager">
+          <button id="album-previous" class="quiet" type="button">上一页</button>
+          <button id="album-next" class="quiet" type="button">下一页</button>
+        </div>
+      </section>
+
+      <section id="people-view" class="view" hidden>
+        <header class="view-head">
+          <div>
+            <h2 class="view-title">人物</h2>
+            <p id="people-summary" class="view-sub" role="status">正在读取人物…</p>
+          </div>
+        </header>
+        <section id="people-section" class="places-section" aria-labelledby="people-important-title">
+          <h3 id="people-important-title">重要人物</h3>
+          <p id="people-pinned-empty" class="muted" hidden>还没有标记重要人物，可从下方「其他人物」中点击星标置顶</p>
+          <div id="people-grid" class="people-grid"></div>
+        </section>
+        <details id="people-other" class="people-details" hidden>
+          <summary id="people-other-summary">其他未标记人物（0 位）</summary>
+          <div id="people-other-grid" class="people-grid"></div>
+        </details>
+        <details id="people-hidden" class="people-details" hidden>
+          <summary id="people-hidden-summary">已隐藏人物</summary>
+          <div id="people-hidden-grid" class="people-grid"></div>
+        </details>
+      </section>
+
+      <section id="detail-view" class="view" hidden>
+        <div class="detail-toolbar">
+          <button id="detail-back" class="quiet" type="button">← 返回</button>
+          <div class="detail-title">
+            <span id="detail-resolution" class="muted"></span>
+          </div>
+          <div class="viewer-controls" aria-label="大图缩放">
+            <button id="detail-fit" class="quiet" type="button">适应窗口</button>
+            <button id="detail-actual" class="quiet" type="button">100%</button>
+            <button id="detail-zoom-out" class="quiet" type="button" aria-label="缩小">−</button>
+            <span id="detail-zoom-label">适应</span>
+            <button id="detail-zoom-in" class="quiet" type="button" aria-label="放大">＋</button>
+            <button id="detail-reveal-explorer" class="quiet" type="button" title="在 Windows 文件资源管理器中定位此文件">打开文件位置</button>
+            <button id="detail-sanitized-download" class="quiet" type="button" title="下载已剥离 GPS/EXIF 元数据的干净副本（原图不变）">去隐私下载</button>
+            <button id="detail-live-play" class="quiet" type="button" hidden title="播放苹果实况照片伴随动态">▶ 实况 LIVE</button>
+            <button id="detail-lightbox-open" class="quiet" type="button" title="沉浸式全屏大图预览">沉浸大图</button>
+            <button id="detail-sidebar-toggle" class="quiet" type="button" aria-expanded="true" aria-controls="detail-sidebar">信息栏</button>
+          </div>
+        </div>
+        <div class="detail-layout" id="detail-layout">
+          <div id="detail-viewer" class="detail-viewer fit-mode">
+            <img id="detail-image" alt="" draggable="false">
+            <video id="detail-video" class="detail-video" controls playsinline preload="metadata" hidden></video>
+            <div id="detail-image-loading" class="detail-image-loading" hidden>正在加载原图…</div>
+            <p id="detail-media-note" class="detail-media-note" hidden></p>
+            <div id="detail-privacy-shield" class="privacy-shield detail-privacy-shield">
+              <button id="detail-privacy-reveal" class="privacy-shield-btn" type="button">点击临时查看此图</button>
+              <span class="privacy-shield-hint">隐私遮挡已开启</span>
+            </div>
+            <div id="detail-image-error" class="image-error" hidden>
+              <span id="detail-image-error-text">原图读取或 HEIC/HEIF 本地解码失败。</span>
+              <button id="detail-retry-image" class="quiet" type="button">重新加载原图</button>
+            </div>
+          </div>
+          <aside id="detail-sidebar" class="detail-sidebar">
+            <section class="detail-primary-card">
+              <strong id="detail-path" class="detail-filename">正在读取…</strong>
+              <div class="detail-current-state">
+                <span id="detail-organization-source" class="artwork-source"></span>
+                <span id="detail-privacy-source" class="chip" role="status"></span>
+              </div>
+              <dl id="detail-quickmeta" class="detail-quickmeta"></dl>
+              <div class="detail-action-tabs" role="group" aria-label="图片操作">
+                <button class="quiet" type="button" aria-expanded="false" aria-controls="detail-category-panel">改分类</button>
+                <button class="quiet" type="button" aria-expanded="false" aria-controls="detail-privacy-panel">设隐私</button>
+                <button class="quiet" type="button" aria-expanded="false" aria-controls="detail-similar-actions">找相似</button>
+                <button class="quiet" type="button" aria-expanded="false" aria-controls="detail-note-panel">记备注</button>
+              </div>
+              <div id="detail-category-panel" class="detail-action-panel" hidden>
+                <div id="detail-quick-categories" class="detail-quick-categories" role="group" aria-label="一键快捷归类"></div>
+                <div class="detail-organization-actions">
+                  <select id="detail-organization-category" aria-label="选择大类"><option value="">选择大类…</option></select>
+                  <button id="detail-organization-categorize" class="primary" type="button">分类并完成</button>
+                  <button id="detail-organization-reopen" class="quiet" type="button">返回未分类</button>
+                </div>
+                <button id="detail-review" class="quiet" type="button">进入人工复核</button>
+              </div>
+              <div id="detail-privacy-panel" class="detail-action-panel" hidden>
+                <div id="detail-privacy-actions" class="privacy-actions" role="group" aria-label="设置隐私">
+                  <button class="quiet" type="button" data-privacy-action="normal" aria-pressed="false">确认常规</button>
+                  <button class="quiet" type="button" data-privacy-action="nsfw" aria-pressed="false">常规私密</button>
+                  <button class="quiet" type="button" data-privacy-action="private_self" aria-pressed="false">本人隐私</button>
+                </div>
+              </div>
+              <div id="detail-similar-actions" class="detail-action-panel" hidden>
+                <button id="detail-similar" class="quiet" type="button">查找相似图片</button>
+                <button id="detail-visual-similar" class="quiet" type="button" title="按 SigLIP 2 画面与画风向量查找相似图片">找画面/画风相似</button>
+              </div>
+              <div id="detail-note-panel" class="detail-action-panel detail-memory" hidden>
+                <textarea id="detail-memory-note" maxlength="1000" rows="2" placeholder="写一句只有自己懂的备注…"></textarea>
+                <div class="detail-memory-actions">
+                  <button id="detail-memory-save" class="primary" type="button">保存备注</button>
+                  <button id="detail-memory-clear" class="quiet" type="button">清空</button>
+                </div>
+                <p id="detail-memory-status" class="detail-meta"></p>
+              </div>
+            </section>
+            <details class="analysis-tools" id="detail-text-privacy" hidden>
+              <summary>文字隐私线索 <span id="detail-text-clues"></span></summary>
+              <div id="detail-text-evidence" class="analysis-tools-body"></div>
+            </details>
+            <section id="similar-panel" class="similar-panel" hidden>
+              <div class="similar-head">
+                <strong>相似图片候选</strong>
+                <button id="similar-close" class="quiet" type="button">关闭</button>
+              </div>
+              <p id="similar-status" class="detail-meta"></p>
+              <div id="similar-list" class="similar-list"></div>
+              <button id="similar-select" class="primary" type="button" hidden>选中候选并回到图库分类</button>
+            </section>
+            <details class="analysis-tools" id="analysis-tools">
+              <summary>诊断与模型详情</summary>
+              <div class="analysis-tools-body">
+                <div class="detail-identity"><span>完整路径</span><code id="detail-full-path"></code></div>
+                <p id="detail-summary-line" class="detail-summary" hidden></p>
+                <div class="detail-identity"><span>SHA-256</span><code id="detail-sha"></code></div>
+                <div class="detail-artwork-decision">
+                  <label class="artwork-toggle"><input id="detail-artwork-check" type="checkbox"><span>纯下载绘画作品（artwork）</span></label>
+                  <span id="detail-artwork-source" class="artwork-source"></span>
+                  <button id="detail-artwork-clear" class="quiet" type="button">恢复模型判断</button>
+                </div>
+                <div id="detail-basic" class="detail-basic"></div>
+                <details id="detail-exif" class="detail-subcard">
+                  <summary>原始 EXIF</summary>
+                  <pre id="detail-exif-values"></pre>
+                </details>
+                <details class="detail-subcard detail-dev-ops">
+                  <summary>单图重扫与调试操作</summary>
+                  <div class="detail-operations">
+                    <button id="detail-copy-path" class="quiet" type="button">复制路径</button>
+                    <button id="detail-copy-sha" class="quiet" type="button">复制 SHA</button>
+                    <button id="detail-classify" class="quiet detail-task" type="button">通用模型重扫</button>
+                    <button id="detail-ram" class="quiet detail-task" type="button">RAM++ 密集标签</button>
+                    <button id="detail-wd" class="quiet detail-task" type="button">WD 重扫</button>
+                    <button id="detail-joycaption" class="quiet detail-task" type="button">JoyCaption 重扫</button>
+                    <button id="detail-ocr" class="quiet detail-task" type="button">文本识别全流程</button>
+                    <button id="detail-nudenet" class="quiet detail-task" type="button">NudeNet 重扫</button>
+                    <button id="detail-marqo" class="quiet detail-task" type="button">Marqo 重扫</button>
+                    <button id="detail-refresh" class="quiet" type="button">刷新证据</button>
+                  </div>
+                  <p id="detail-job-status" class="detail-meta">没有正在运行的单图任务。</p>
+                  <div id="detail-job-actions" class="detail-job-actions" hidden>
+                    <button id="detail-view-task" class="quiet" type="button">查看运行任务</button>
+                    <button id="detail-cancel-task" class="danger" type="button">停止当前任务</button>
+                  </div>
+                </details>
+                <div id="detail-metadata"></div>
+              </div>
+            </details>
+          </aside>
+        </div>
+      </section>
+
+      <section id="review-view" class="view" hidden>
+        <div class="review-stats" aria-label="复核进度">
+          <div class="review-mode-switch" role="group" aria-label="确认模式">
+            <button id="review-mode-single" class="active" type="button" aria-pressed="true">逐张速审</button>
+            <button id="review-mode-batch" type="button" aria-pressed="false">按建议批量确认</button>
+          </div>
+          <button class="stat active" data-queue="open" type="button"><strong id="stat-open">0</strong><span>待确认</span></button>
+          <button class="stat" data-queue="deferred" type="button"><strong id="stat-deferred">0</strong><span>暂缓</span></button>
+          <button class="stat" data-queue="completed" type="button"><strong id="stat-completed">0</strong><span>已完成</span></button>
+          <div class="review-progress" aria-label="复核进度条">
+            <div class="progress-track"><span id="review-progress-fill" class="progress-fill"></span></div>
+            <span id="review-progress-text" class="progress-text">正在统计…</span>
+          </div>
+          <label class="auto-advance"><input id="review-auto-advance" type="checkbox" checked><span>确认后自动下一张</span></label>
+        </div>
+
+        <section id="review-batch-panel" class="review-batch-panel" hidden aria-label="按 AI 建议批量确认">
+          <div class="batch-header">
+            <div>
+              <p class="eyebrow">批量整理</p>
+              <h2 class="batch-title">按 AI 建议大类批量确认</h2>
+              <p id="batch-summary" class="muted">默认勾选同一建议大类下的全部图片；点一下把不像的排除，其余一键确认入库。</p>
+            </div>
+            <div class="batch-scope-controls">
+              <select id="batch-queue-scope" aria-label="批量范围">
+                <option value="open" selected>仅待复核队列</option>
+                <option value="uncategorized">全库未分类</option>
+              </select>
+              <button id="batch-refresh" class="quiet" type="button">刷新</button>
+            </div>
+          </div>
+          <div id="batch-buckets" class="batch-buckets" role="tablist" aria-label="建议大类分组"></div>
+          <div class="batch-action-bar" id="batch-action-bar">
+            <span id="batch-selection-info" class="batch-selection-info">已勾选 0 张</span>
+            <div class="batch-action-buttons">
+              <button id="batch-select-all" class="quiet" type="button">全选本批</button>
+              <button id="batch-clear-all" class="quiet" type="button">全部取消</button>
+              <span id="batch-move-group" class="batch-move-group" hidden>
+                <select id="batch-move-target" aria-label="转归目标大类"></select>
+                <button id="batch-move-btn" class="quiet" type="button">将已排除转归该类</button>
+              </span>
+              <button id="batch-confirm-btn" class="primary success" type="button" disabled>一键确认已选归入此大类</button>
+            </div>
+          </div>
+          <div id="batch-empty" class="inline-empty" hidden>当前范围内没有待批量确认的内容。</div>
+          <div id="batch-grid" class="batch-grid"></div>
+        </section>
+
+        <div class="workspace" id="review-single-workspace">
+          <aside class="queue-panel">
+            <div class="queue-tools">
+              <label for="queue">队列</label>
+              <select id="queue">
+                <option value="open">待确认</option><option value="deferred">暂缓</option>
+                <option value="completed">已完成</option><option value="all">全部复核记录</option>
+                <option value="catalog">全部已分类内容</option>
+              </select>
+              <label for="search">路径搜索</label>
+              <input id="search" type="search" placeholder="文件名或相对路径">
+            </div>
+            <div class="queue-count" id="queue-count">正在读取…</div>
+            <div class="queue-list" id="queue-list"></div>
+            <div class="pager"><button id="previous-page" class="quiet" type="button">上一页</button><button id="next-page" class="quiet" type="button">下一页</button></div>
+          </aside>
+
+          <section class="review-panel" id="review-panel" hidden>
+            <div class="visual-column">
+              <div class="image-stage" id="review-image-stage">
+                <img id="review-image" alt="待复核图片缩略图">
+                <div id="review-privacy-shield" class="privacy-shield">
+                  <button id="review-privacy-reveal" class="privacy-shield-btn" type="button">点击临时查看此图</button>
+                  <span class="privacy-shield-hint">隐私遮挡已开启</span>
+                </div>
+                <div id="image-error" class="image-error" hidden>
+                  <span>本地缩略图生成或读取失败。</span>
+                  <button id="retry-image" class="quiet" type="button">强制重新生成</button>
+                </div>
+              </div>
+              <details class="review-evidence-drawer" id="review-evidence-drawer">
+                <summary>查看模型原始判断与技术证据</summary>
+                <div class="review-evidence-body">
+                  <div class="path-block"><div class="section-label">内容路径</div><div id="paths"></div></div>
+                  <div class="reason-block"><div class="section-label">为什么进入队列</div><div class="chips" id="reasons"></div></div>
+                  <div class="model-block"><div class="section-label">模型原始判断</div><div class="chips" id="model-tags"></div><p id="model-summary"></p><p class="confidence" id="confidence"></p></div>
+                  <div class="model-block specialized-block" id="wd-block">
+                    <div class="section-label">WD 动漫/漫画专项标签</div>
+                    <div class="chips" id="wd-tags"></div><p id="wd-meta"></p>
+                  </div>
+                  <div class="model-block specialized-block" id="ocr-block">
+                    <div class="section-label">PP-OCR 文字隐私/成人候选</div>
+                    <div class="chips" id="ocr-tags"></div><p id="ocr-meta"></p>
+                  </div>
+                  <div class="model-block specialized-block" id="nudenet-block">
+                    <div class="section-label">NudeNet 320n 显式部位证据</div>
+                    <div class="chips" id="nudenet-tags"></div><p id="nudenet-meta"></p>
+                  </div>
+                  <div class="model-block specialized-block" id="marqo-block">
+                    <div class="section-label">Marqo 384 全图 NSFW 证据</div>
+                    <div class="chips" id="marqo-tags"></div><p id="marqo-meta"></p>
+                  </div>
+                  <div class="model-block specialized-block primary-safety-block" id="blue-eye-block">
+                    <div class="section-label">Blue-Eye 高清安全复核</div>
+                    <div class="chips" id="blue-eye-tags"></div><p id="blue-eye-meta"></p>
+                  </div>
+                  <div class="model-block specialized-block primary-safety-block" id="vlm-arbiter-block" hidden>
+                    <strong>Qwen3.6 争议图终审</strong>
+                    <p id="vlm-arbiter-meta" class="vlm-arbiter-result"></p>
+                  </div>
+                  <div class="model-block specialized-block" id="freepik-block">
+                    <div class="section-label">Freepik 通用安全复核</div>
+                    <div class="chips" id="freepik-tags"></div><p id="freepik-meta"></p>
+                  </div>
+                </div>
+              </details>
+            </div>
+
+            <div class="editor-column">
+              <div class="decision-banner" id="decision-banner" hidden></div>
+
+              <section class="fast-triage-card" aria-label="大类快速确认">
+                <p class="eyebrow">分类核对</p>
+                <h2 id="review-triage-question" class="fast-triage-question">AI 建议归入「…」— 确认吗？</h2>
+                <p id="review-triage-sub" class="fast-triage-sub muted"></p>
+                <button id="review-fast-confirm" class="primary success fast-confirm-hero" type="button">
+                  <span id="review-fast-confirm-label">✓ 是的，确认归入建议大类</span>
+                  <kbd>A</kbd>
+                </button>
+                <div class="fast-category-block">
+                  <p class="fast-category-hint">不对？一键改归其他大类（数字键 1–8）：</p>
+                  <div id="review-category-grid" class="fast-category-grid" role="group" aria-label="一键选择大类"></div>
+                </div>
+                <div class="fast-secondary-row">
+                  <button id="defer" class="quiet" type="button">跳过 / 稍后 <kbd>D</kbd></button>
+                  <button id="review-toggle-private" class="quiet" type="button" aria-pressed="false">标记私密</button>
+                  <button id="review-open-lightbox" class="quiet" type="button">沉浸大图</button>
+                </div>
+              </section>
+
+              <details class="review-expert-drawer" id="review-expert-drawer">
+                <summary>高级：精细校对小标签与专项模型（可选）</summary>
+                <div class="review-expert-body">
+                  <div class="primary-actions">
+                    <button id="approve" class="quiet" type="button">仅按原小标签通过</button>
+                    <button id="edit-standard" class="quiet" type="button">打开 14 项精细标签表单 <kbd>E</kbd></button>
+                    <button id="wd-current" class="quiet" type="button">运行 WD 专项标签</button>
+                  </div>
+                  <form id="standard-form" hidden>
+                    <div class="form-heading"><div><p class="section-label">人工标准</p><h2>修正分类与标签</h2></div><button id="reset-model" class="quiet" type="button">恢复模型值</button></div>
+                    <div class="scalar-grid" id="scalar-fields"></div><div id="tag-fields"></div>
+                    <label class="text-field"><span>自定义标签</span><input id="custom-tags" type="text" maxlength="820" placeholder="用逗号分隔"><small>最多 20 个，每个不超过 40 个字符。</small></label>
+                    <label class="text-field"><span>人工摘要</span><input id="summary" type="text" maxlength="160"></label>
+                    <label class="text-field"><span>纠正备注（可选）</span><textarea id="note" maxlength="500" rows="3"></textarea></label>
+                    <div class="form-actions"><button class="primary" type="submit">保存人工标准</button><button id="cancel-edit" class="quiet" type="button">取消</button></div>
+                  </form>
+                </div>
+              </details>
+
+              <div class="completed-actions" id="completed-actions" hidden><button id="reopen" class="quiet danger" type="button">撤销决定，重新复核</button></div>
+            </div>
+          </section>
+
+          <section class="empty-state" id="empty-state" hidden><div class="empty-mark">✓</div><h2>当前队列已经清空</h2><p>可以切换「按建议批量确认」处理全库未分类内容，或回到图库继续浏览。</p></section>
+        </div>
+      </section>
+
+      <section id="output-view" class="view" hidden>
+        <header class="view-head">
+          <div><h2 class="view-title">复制输出</h2><p id="output-summary" class="view-sub">先选择范围与目标位置，再生成计划。</p></div>
+        </header>
+        <p class="view-hint muted">输出只复制，不改动原图与人工分类状态。保留相对目录结构，逐文件校验 SHA-256，同名不同内容拒绝覆盖；整个分类相册会全部输出，不受分页限制。</p>
+        <div class="output-controls">
+          <label class="text-field"><span>输出范围</span>
+            <select id="output-mode">
+              <option value="album">整个分类相册</option>
+              <option value="manual">所选图片</option>
+            </select>
+          </label>
+          <label class="text-field"><span>分类相册</span>
+            <select id="output-category"><option value="">全部内容</option></select>
+          </label>
+          <label class="text-field"><span>人工分类</span>
+            <select id="output-classification">
+              <option value="categorized">已分类</option>
+              <option value="uncategorized">未分类</option>
+              <option value="all">全部</option>
+            </select>
+          </label>
+          <label class="text-field"><span>安全分级（SFW / NSFW 分堆）</span>
+            <select id="output-nsfw">
+              <option value="">全部（不按 NSFW 过滤）</option>
+              <option value="sfw">仅 SFW（安全 + 轻度 &lt; 0.50）</option>
+              <option value="safe">仅严格安全（&lt; 0.20）</option>
+              <option value="nsfw">仅 NSFW（疑似 + 明确 + 显性 ≥ 0.50）</option>
+              <option value="nsfw_high">仅明确 NSFW 及以上（≥ 0.75）</option>
+              <option value="explicit">仅高置信显性（≥ 0.90）</option>
+            </select>
+          </label>
+          <fieldset class="output-correction-rules">
+            <legend>分堆纠正规则（可选）</legend>
+            <label><input id="output-exclude-gray-false-positives" type="checkbox">排除灰区疑似误报（将 0.50–0.75 且二级分级为普通的图归回常规）</label>
+            <label><input id="output-include-wd-missed-nsfw" type="checkbox">补入可能漏判的敏感插画（将低分但二级分级为高敏的图归入敏感）</label>
+            <label><input id="output-prefer-vlm-arbiter" type="checkbox">优先采用 Qwen3.6 终审结论（已终审的争议图按大模型结论分堆）</label>
+          </fieldset>
+          <label class="text-field"><span>目标位置（图片源之外）</span>
+            <input id="output-target" type="text" placeholder="例如 E:\Exports 或 /mnt/e/Exports">
+          </label>
+          <label class="text-field"><span>内容位置</span>
+            <select id="output-scope">
+              <option value="all">活动 + 已归档</option>
+              <option value="active">仅活动</option>
+              <option value="archived">仅已归档</option>
+            </select>
+          </label>
+          <div class="output-actions">
+            <button id="output-plan" class="quiet" type="button">生成计划</button>
+            <button id="output-execute" class="primary" type="button" disabled>执行复制</button>
+            <span id="output-selected-count" class="muted"></span>
+          </div>
+        </div>
+        <div id="output-plan-summary" class="output-plan-summary" hidden></div>
+        <div id="output-result" class="output-result" hidden></div>
+      </section>
+
+      <section id="archive-view" class="view" hidden>
+        <header class="view-head">
+          <div><h2 class="view-title">分类归档相册</h2><p id="archive-summary" class="view-sub">正在读取…</p></div>
+          <div class="view-head-actions"><button id="archive-refresh" class="quiet" type="button">刷新归档</button></div>
+        </header>
+        <p class="view-hint muted">归档代表“主导分类已完成”，不是废弃：归档内容仍保留全部模型标签，可以在这里按类型浏览、按标签搜索、打开详情继续核对或修改人工标准。文件只在执行归档后移动（逐文件 SHA-256 校验），单张可随时撤销。</p>
+        <div class="archive-categories" id="archive-categories" aria-label="归档类型"></div>
+        <div class="archive-filters" aria-label="归档搜索">
+          <input id="archive-items-search" type="search" placeholder="搜索归档内容：路径、摘要、模型或标签">
+          <input id="archive-items-tag" type="search" list="archive-tag-options" placeholder="精确证据标签，例如 ocr:privacy:bank_card">
+          <datalist id="archive-tag-options"></datalist>
+          <select id="archive-items-sensitivity" aria-label="敏感性">
+            <option value="">全部敏感性</option>
+            <option value="normal">normal</option>
+            <option value="personal_private">personal_private</option>
+            <option value="adult">adult</option>
+            <option value="conversation">conversation</option>
+            <option value="financial">financial</option>
+            <option value="identity_document">identity_document</option>
+            <option value="unknown">unknown</option>
+          </select>
+          <label class="bulk-select"><input id="archive-items-conflict" type="checkbox">仅敏感冲突</label>
+          <select id="archive-items-privacy" aria-label="人工隐私标记">
+            <option value="">全部隐私标记</option>
+            <option value="private_self">本人隐私</option>
+            <option value="nsfw">常规私密</option>
+            <option value="normal">已确认常规</option>
+            <option value="unset">自动判断</option>
+          </select>
+          <button id="archive-items-clear" class="quiet" type="button">清除搜索</button>
+          <span id="archive-items-status" class="muted"></span>
+        </div>
+        <div id="archive-items" class="archive-grid"></div>
+        <div class="gallery-pager">
+          <button id="archive-previous" class="quiet" type="button">上一页</button>
+          <button id="archive-next" class="quiet" type="button">下一页</button>
+        </div>
+        <details class="archive-operations" id="archive-operations">
+          <summary>批次记录与待执行草稿（次要信息：仅用于执行、剔除与撤销操作）</summary>
+          <div class="archive-layout">
+            <aside class="archive-batches" id="archive-batches"></aside>
+            <section class="archive-detail">
+              <div class="inline-empty" id="archive-empty">展开左侧批次可以剔除、执行或撤销；日常浏览和搜索请直接使用上方的分类相册。</div>
+              <div id="archive-detail-body" hidden>
+                <div class="archive-detail-head">
+                  <div class="archive-detail-title">
+                    <code id="archive-detail-name"></code>
+                    <p id="archive-detail-meta" class="muted"></p>
+                  </div>
+                  <div class="archive-actions">
+                    <button id="archive-exclude" class="quiet" type="button" disabled>剔除所选</button>
+                    <button id="archive-execute" class="primary" type="button">执行归档</button>
+                    <button id="archive-restore-selected" class="quiet" type="button" disabled>撤销所选归档</button>
+                    <button id="archive-restore-all" class="quiet" type="button" hidden>撤销整批归档</button>
+                    <button id="archive-delete" class="quiet danger" type="button">删除草稿</button>
+                  </div>
+                </div>
+                <div id="archive-batch-items" class="archive-items"></div>
+              </div>
+            </section>
+          </div>
+        </details>
+      </section>
+
+      <section id="insights-view" class="view" hidden>
+        <header class="view-head">
+          <div>
+            <h2 class="view-title">图库概览与相似去重</h2>
+            <p id="insights-subtitle" class="view-sub">正在统计本地图库数据…</p>
+          </div>
+          <div class="view-head-actions">
+            <button id="insights-refresh" class="quiet" type="button">刷新统计</button>
+          </div>
+        </header>
+
+        <div class="insights-body">
+          <div id="insights-kpi-grid" class="insights-kpi-grid" aria-label="核心指标"></div>
+
+          <section class="insight-panel multimodel-panel" aria-label="多模型联合分析与误报排查">
+            <div class="insight-panel-head">
+              <div>
+                <p class="eyebrow">联合判断</p>
+                <h3>多模型联合分析与误报排查</h3>
+                <p id="insights-multimodel-summary" class="muted">正在汇总不同分析结果之间的交叉线索…</p>
+              </div>
+            </div>
+            <div id="insights-multimodel-grid" class="multimodel-grid"></div>
+          </section>
+
+          <section class="insight-panel nsfw-panel" aria-label="内容安全与 NSFW 分级">
+            <div class="insight-panel-head">
+              <div>
+                <p class="eyebrow">内容安全分级</p>
+                <h3>内容安全与 NSFW 等级分布</h3>
+                <p id="insights-nsfw-summary" class="muted">正在统计 Marqo NSFW 评分…</p>
+              </div>
+              <div class="nsfw-panel-actions">
+                <button id="insights-export-sfw" class="quiet" type="button">导出 SFW 堆</button>
+                <button id="insights-export-nsfw" class="quiet" type="button">导出 NSFW 堆</button>
+              </div>
+            </div>
+            <div id="insights-nsfw-ratio" class="nsfw-ratio-wrap"></div>
+            <div class="nsfw-split-grid">
+              <div>
+                <p class="eyebrow">分级明细（点击直达图库）</p>
+                <div id="insights-nsfw-tiers" class="breakdown-list"></div>
+              </div>
+              <div>
+                <p class="eyebrow">NSFW 按内容类型分布（≥ 0.50）</p>
+                <div id="insights-nsfw-categories" class="breakdown-list"></div>
+              </div>
+            </div>
+          </section>
+
+          <div class="insights-charts-grid">
+            <section class="insight-panel" aria-label="拍摄年份时间线">
+              <div class="insight-panel-head">
+                <div>
+                  <p class="eyebrow">时间线</p>
+                  <h3>年份时间线</h3>
+                </div>
+                <span id="insights-unknown-date" class="muted"></span>
+              </div>
+              <div id="insights-year-chart" class="year-chart"></div>
+            </section>
+
+            <section class="insight-panel" aria-label="大类与格式分布">
+              <div class="insight-panel-head">
+                <div>
+                  <p class="eyebrow">分类占比</p>
+                  <h3>分类与格式分布</h3>
+                </div>
+              </div>
+              <div id="insights-category-bars" class="breakdown-list"></div>
+              <div class="breakdown-divider"></div>
+              <div id="insights-format-bars" class="breakdown-list"></div>
+            </section>
+          </div>
+
+          <div class="insights-charts-grid">
+            <section class="insight-panel" aria-label="拍摄地点分布">
+              <div class="insight-panel-head">
+                <div>
+                  <p class="eyebrow">拍摄地点</p>
+                  <h3>拍摄地点分布</h3>
+                </div>
+                <span class="muted">点击地点可在图库中浏览</span>
+              </div>
+              <div id="insights-places-bars" class="breakdown-list"></div>
+            </section>
+
+            <section class="insight-panel" aria-label="常用设备分布">
+              <div class="insight-panel-head">
+                <div>
+                  <p class="eyebrow">拍摄设备</p>
+                  <h3>常用设备分布</h3>
+                </div>
+                <span class="muted">点击机型可在图库中筛选</span>
+              </div>
+              <div id="insights-cameras-bars" class="breakdown-list"></div>
+            </section>
+          </div>
+
+          <section class="insight-panel duplicates-panel" aria-label="相似图并排对比">
+            <div class="insight-panel-head">
+              <div>
+                <h3>相似内容比对</h3>
+                <p id="duplicates-summary" class="muted" aria-live="polite">相似的照片和视频可以放在一起查看。</p>
+              </div>
+              <div class="duplicates-controls">
+                <select id="duplicates-mode" aria-label="比对方式">
+                  <option value="phash" selected>像素近似</option>
+                  <option value="semantic">连拍与裁切（语义）</option>
+                </select>
+                <select id="duplicates-distance" aria-label="像素比对严格程度">
+                  <option value="3">严格比对</option>
+                  <option value="6" selected>标准比对</option>
+                  <option value="10">宽松比对</option>
+                </select>
+                <select id="duplicates-similarity" aria-label="最低相似度" hidden>
+                  <option value="0.97">极度相似（97%）</option>
+                  <option value="0.94" selected>连拍与裁切（94% · 推荐）</option>
+                  <option value="0.91">同场景相近（91%）</option>
+                </select>
+                <button id="duplicates-refresh" class="quiet" type="button">重新比对</button>
+              </div>
+            </div>
+            <div id="duplicates-empty" class="inline-empty" hidden>
+              <p id="duplicates-empty-text">没有找到相似内容。</p>
+              <button id="duplicates-run-hash" class="primary" type="button" hidden>前往任务页扫描图片</button>
+            </div>
+            <div id="duplicates-groups" class="duplicates-groups"></div>
+          </section>
+        </div>
+      </section>
+
+      <section id="tasks-view" class="view" hidden>
+        <section class="queue-overview" aria-label="队列概况">
+          <div class="queue-overview-head">
+            <div><p class="eyebrow">任务队列</p><h2>队列概况</h2></div>
+            <button id="queue-refresh" class="quiet" type="button">刷新队列</button>
+          </div>
+          <p class="muted">默认展示「核心底座 + 6 按需专项」日常任务；其余备用模型已折叠到底部，历史分析结果不受影响。点击按钮只预填下方表单，确认后再开始运行。</p>
+          <div id="queue-cards" class="queue-cards"></div>
+          <details id="legacy-queue-drawer" class="legacy-queue-drawer">
+            <summary id="legacy-queue-summary">其他备用模型（历史结果保留，日常无需全库运行）</summary>
+            <div id="legacy-queue-cards" class="queue-cards"></div>
+          </details>
+        </section>
+        <section class="failure-panel" aria-label="失败诊断">
+          <div class="queue-overview-head">
+            <div><p class="eyebrow">异常排查</p><h2>失败诊断</h2></div>
+            <button id="failures-refresh" class="quiet" type="button">刷新诊断</button>
+          </div>
+          <p class="muted">只读汇总当前模型版本的失败原因，历史版本错误单独折叠；点击失败项只打开现有详情，不会重试或修改原图。</p>
+          <div id="failures-summary" class="failure-summary"></div>
+          <div id="failures-groups" class="failure-groups"></div>
+          <details class="failure-advanced">
+            <summary>详细错误记录</summary>
+            <div id="failures-advanced" class="failure-advanced-body"></div>
+          </details>
+          <p id="failures-empty" class="muted" hidden>当前没有需要处理的失败记录。</p>
+        </section>
+        <section class="retry-panel" aria-label="失败范围续跑">
+          <div class="queue-overview-head">
+            <div><p class="eyebrow">失败重试</p><h2>失败项重试</h2></div>
+          </div>
+          <p class="muted">先预览当前模型版本可重试的失败范围，再显式启动；已成功内容不会重跑，文件缺失或明显解码失败列为不建议直接重试。</p>
+          <div class="retry-controls">
+            <label class="text-field"><span>任务</span><select id="retry-task"></select></label>
+            <label class="text-field"><span>分类范围</span>
+              <select id="retry-classification">
+                <option value="uncategorized">未分类（默认）</option>
+                <option value="categorized">已分类</option>
+                <option value="all">全部分类</option>
+              </select>
+            </label>
+            <label class="text-field"><span>相册范围</span><select id="retry-album"><option value="">整个当前图片库</option></select></label>
+          </div>
+          <div class="retry-actions">
+            <button id="retry-preview" class="primary" type="button">预览可重试失败</button>
+            <button id="retry-start" class="quiet" type="button" hidden>按预览范围启动续跑</button>
+            <label id="retry-risky-wrap" class="check-option" hidden><input id="retry-include-risky" type="checkbox"><span>同时重试文件缺失/解码失败（不保证有效）</span></label>
+          </div>
+          <div id="retry-result" class="retry-result" hidden></div>
+        </section>
+        <div class="task-layout">
+          <form id="task-form" class="task-card">
+            <p class="eyebrow">本地任务</p><h2>运行常用任务</h2>
+            <p class="muted">这里只能运行预先允许的本地命令，不能输入任意命令。原图始终只读。</p>
+            <label class="text-field"><span>任务</span><select id="task-name"></select></label>
+            <p id="task-note" class="muted task-note">选择一个任务查看用途说明。</p>
+            <label class="text-field task-option" data-task-option="model"><span>专项模型版本</span><select id="task-model"></select></label>
+            <label class="text-field task-option" data-task-option="album"><span>相册范围</span><select id="task-album"><option value="">整个当前图片库</option></select></label>
+            <label class="text-field task-option" data-task-option="mediaMode" hidden><span>文件范围</span>
+              <select id="task-media-mode">
+                <option value="videos">仅视频</option>
+                <option value="long_images">仅长图</option>
+                <option value="all">视频和全部图片</option>
+              </select>
+            </label>
+            <label class="text-field task-option" data-task-option="blueEyeMedia" hidden><span>复核内容</span>
+              <select id="task-blue-eye-media">
+                <option value="images">仅图片</option>
+                <option value="videos">仅视频</option>
+                <option value="all">图片和视频</option>
+              </select>
+            </label>
+            <label class="text-field task-option" data-task-option="scope"><span>归档范围</span>
+              <select id="task-scope">
+                <option value="active">仅未归档（默认）</option>
+                <option value="archived">仅已归档</option>
+                <option value="all">未归档 + 已归档</option>
+              </select>
+            </label>
+            <label class="text-field task-option" data-task-option="scope"><span>分类范围</span>
+              <select id="task-classification">
+                <option value="uncategorized">未分类（默认）</option>
+                <option value="categorized">已分类</option>
+                <option value="all">全部分类</option>
+              </select>
+            </label>
+            <label class="text-field task-option" data-task-option="disputeMode" hidden><span>终审范围</span>
+              <select id="task-dispute-mode">
+                <option value="high_value">高价值分歧（跳过灰区安全共识 · 推荐）</option>
+                <option value="disputed">分级有分歧的图片</option>
+                <option value="marqo_missed">可能漏判的敏感图</option>
+                <option value="marqo_only">可能被误判为敏感的图片</option>
+                <option value="all">全部图片</option>
+              </select>
+            </label>
+            <label class="check-option task-option" data-task-option="vlmForce" hidden><input id="task-vlm-force" type="checkbox"><span>重新处理已终审的图片</span></label>
+            <div class="task-number-grid">
+              <label class="text-field task-option" data-task-option="limit"><span>数量</span><input id="task-limit" type="number" min="1" max="50000" value="20"></label>
+              <label class="text-field task-option" data-task-option="depth"><span>流水线深度</span><input id="task-depth" type="number" min="1" max="4" value="2"></label>
+            </div>
+            <label class="text-field task-option" data-task-option="extension"><span>扩展名筛选</span><input id="task-extension" type="text" placeholder="例如 jpg,png"></label>
+            <label class="text-field task-option" data-task-option="ocrMaxSide"><span>OCR 输入最大边</span><input id="task-ocr-max-side" type="number" min="1024" max="4000" value="2560"></label>
+            <label class="text-field task-option" data-task-option="gpuLimit"><span>显存上限（MB）</span><input id="task-gpu-limit" type="number" min="512" max="14336" value="8192"></label>
+            <label class="text-field task-option" data-task-option="performance"><span>性能档位</span>
+              <select id="task-performance">
+                <option value="balanced">平衡模式（75% 性能 · 推荐，打字流畅）</option>
+                <option value="full">全速模式（100% 性能 · 离开电脑挂机用）</option>
+                <option value="quiet">静音后台（50% 性能 · 轻度办公/影音无感）</option>
+              </select>
+            </label>
+            <label class="text-field task-option" data-task-option="previewLimit"><span>静态预览生成数量</span><input id="task-preview-limit" type="number" min="10" max="5000" value="500"></label>
+            <label class="check-option task-option" data-task-option="force" hidden><input id="task-force" type="checkbox"><span>重新整理已处理的截图</span></label>
+            <label class="check-option task-option" data-task-option="clipstralForce" hidden><input id="task-clipstral-force" type="checkbox"><span>重新整理已能搜索的文件</span></label>
+            <div id="task-preflight" class="task-preflight" hidden></div>
+            <div id="task-command" class="command-preview"></div>
+            <button id="task-run" class="primary" type="submit">开始任务</button>
+          </form>
+          <section class="task-card task-monitor">
+            <div class="task-monitor-head"><div><p class="eyebrow">当前进度</p><h2 id="job-title">没有正在运行的任务</h2></div><button id="task-cancel" class="quiet danger" type="button" disabled>停止任务</button></div>
+            <p id="job-meta" class="muted">任务完成后，图库和统计会自动刷新。</p>
+            <pre id="job-log" class="job-log">等待任务…</pre>
+          </section>
+        </div>
+        <section class="task-history-panel" aria-label="任务历史">
+          <div class="queue-overview-head">
+            <div><p class="eyebrow">运行记录</p><h2>最近任务历史</h2></div>
+            <button id="job-history-refresh" class="quiet" type="button">刷新历史</button>
+          </div>
+          <p class="muted">只保存最近约 50 次任务的元数据（时间、状态、数量、范围与模型），不保存日志、图片或 OCR 文本；“回到结果范围”只恢复筛选条件，不重新运行。</p>
+          <div id="job-history-list" class="job-history-list"></div>
+          <p id="job-history-empty" class="muted" hidden>还没有任务历史。</p>
+        </section>
+      </section>
+    </main>
+  </div>
+</div>
+
+<div id="shortcut-help" class="shortcut-help" hidden role="dialog" aria-modal="true" aria-label="键盘快捷键">
+  <div class="shortcut-card">
+    <div class="shortcut-head"><h2>键盘快捷键</h2><button id="shortcut-close" class="quiet" type="button">关闭</button></div>
+    <dl>
+      <div><dt>J / ↓</dt><dd>下一张</dd></div>
+      <div><dt>K / ↑</dt><dd>上一张</dd></div>
+      <div><dt>A</dt><dd>确认归入 AI 建议大类</dd></div>
+      <div><dt>E</dt><dd>分类错误，填写标准</dd></div>
+      <div><dt>D</dt><dd>稍后处理</dd></div>
+      <div><dt>U</dt><dd>撤销最近一次人工操作</dd></div>
+      <div><dt>空格</dt><dd>放大 / 还原当前图片</dd></div>
+      <div><dt>Ctrl + K</dt><dd>打开快速命令面板</dd></div>
+      <div><dt>P</dt><dd>开关隐私遮挡浏览</dd></div>
+      <div><dt>← / →</dt><dd>沉浸大图上一张 / 下一张</dd></div>
+      <div><dt>1 – 8</dt><dd>复核页 / 沉浸大图内一键选择大类</dd></div>
+      <div><dt>N</dt><dd>沉浸大图内快速记一条记忆备注</dd></div>
+      <div><dt>?</dt><dd>显示 / 隐藏本帮助</dd></div>
+    </dl>
+    <p class="shortcut-note muted">图库默认显示全部内容。关键词搜索匹配路径、摘要与标签，「画面和文字」可用自然语言查找画面与已索引的文字。顶部空间决定浏览范围。</p>
+    <details class="shortcut-guide">
+      <summary>界面说明</summary>
+      <ul>
+        <li>artwork = 纯粹下载的绘画作品；照片、截图或实物上的印花不算。</li>
+        <li>分类相册按人工主类组织，没有人工主类时显示确定性建议；包含活动与已归档内容，同一内容只出现一次，不移动、不复制、不删除原图。</li>
+        <li>复制输出只复制，保留相对目录并逐文件校验，不改动原图与人工分类。</li>
+        <li>网格以画面为主。「完整」保留整张画面，「裁切」填满缩略图。完整证据可在详情的「诊断与模型详情」中展开。</li>
+      </ul>
+    </details>
+  </div>
+</div>
+<div id="archive-dialog" class="archive-dialog" hidden role="dialog" aria-modal="true" aria-label="新建归档批次">
+  <form class="archive-dialog-card" id="archive-dialog-form">
+    <div class="form-heading"><div><p class="section-label">NEW BATCH</p><h2>新建归档批次</h2></div></div>
+    <label class="text-field"><span>归档类型（决定默认目录与台账标签）</span><select id="archive-dialog-category"></select></label>
+    <label class="text-field"><span>批次名称</span><input id="archive-dialog-name" maxlength="64" required></label>
+    <label class="text-field"><span>归档目录</span><input id="archive-dialog-root" maxlength="400"></label>
+    <p id="archive-dialog-count" class="muted"></p>
+    <div class="form-actions">
+      <button class="primary" type="submit">创建草稿</button>
+      <button id="archive-dialog-cancel" class="quiet" type="button">取消</button>
+    </div>
+  </form>
+</div>
+<div id="lightbox" class="lightbox" hidden role="dialog" aria-modal="true" aria-label="沉浸大图预览">
+  <div class="lightbox-top">
+    <div class="lightbox-title-wrap">
+      <span id="lightbox-counter" class="lightbox-counter">1 / 1</span>
+      <span id="lightbox-title" class="lightbox-title"></span>
+    </div>
+    <div class="lightbox-controls">
+      <button id="lightbox-zoom-out" class="lightbox-btn" type="button" title="缩小 (-)">−</button>
+      <button id="lightbox-zoom-fit" class="lightbox-btn" type="button" title="适应屏幕 (0)">适应</button>
+      <button id="lightbox-zoom-in" class="lightbox-btn" type="button" title="放大 (+)">+</button>
+      <span id="lightbox-zoom-label" class="lightbox-zoom-label">适应</span>
+      <button id="lightbox-detail" class="lightbox-btn" type="button" title="打开完整详情页">完整详情</button>
+      <button id="lightbox-close" class="lightbox-btn lightbox-close" type="button" aria-label="关闭大图 (Esc)">✕</button>
+    </div>
+  </div>
+  <div id="lightbox-stage" class="lightbox-stage">
+    <button id="lightbox-prev" class="lightbox-nav lightbox-prev" type="button" aria-label="上一张 (←)">‹</button>
+    <div id="lightbox-canvas" class="lightbox-canvas">
+      <img id="lightbox-image" alt="">
+      <video id="lightbox-video" class="lightbox-video" controls playsinline preload="metadata" hidden></video>
+      <div id="lightbox-loading" class="lightbox-loading" hidden>正在加载高清原图…</div>
+      <div id="lightbox-shield" class="lightbox-shield" hidden>
+        <p>隐私遮挡已开启</p>
+        <button id="lightbox-reveal" class="primary" type="button">临时查看此图</button>
+      </div>
+    </div>
+    <button id="lightbox-next" class="lightbox-nav lightbox-next" type="button" aria-label="下一张 (→)">›</button>
+  </div>
+  <div class="lightbox-hud">
+    <div class="lightbox-hud-row">
+      <div id="lightbox-badges" class="lightbox-badges"></div>
+      <p id="lightbox-summary" class="lightbox-summary"></p>
+      <div class="lightbox-quick-actions">
+        <div id="lightbox-categories" class="lightbox-categories" role="group" aria-label="快捷分类 (数字键 1-8)"></div>
+        <div id="lightbox-privacy-actions" class="privacy-actions" role="group" aria-label="快捷设置隐私">
+          <button class="lightbox-cat-pill" type="button" data-privacy-action="normal" aria-pressed="false">确认常规</button>
+          <button class="lightbox-cat-pill" type="button" data-privacy-action="nsfw" aria-pressed="false">常规私密</button>
+          <button id="lightbox-privacy-btn" class="lightbox-cat-pill" type="button" data-privacy-action="private_self" aria-pressed="false">本人隐私</button>
+        </div>
+        <button id="lightbox-note-btn" class="lightbox-btn" type="button" aria-expanded="false" title="快速写记忆备注 (快捷键 N)">备注</button>
+      </div>
+    </div>
+    <form id="lightbox-note-bar" class="lightbox-note-bar" hidden>
+      <input id="lightbox-note-input" type="text" maxlength="1000" placeholder="写一句记忆备注，Enter 保存…">
+      <button id="lightbox-note-save" class="primary" type="submit">保存备注</button>
+    </form>
+    <div id="lightbox-filmstrip" class="lightbox-filmstrip" aria-label="胶片缩略图条"></div>
+  </div>
+</div>
+<div id="command-palette" class="command-palette" hidden role="dialog" aria-modal="true" aria-label="快速命令面板">
+  <div class="command-palette-card">
+    <div class="command-input-wrap">
+      <svg viewBox="0 0 24 24" width="18" height="18" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><circle cx="11" cy="11" r="7"/><path d="M20 20l-3.5-3.5"/></svg>
+      <input id="command-input" type="search" autocomplete="off" spellcheck="false" placeholder="输入命令、分类、主题、视图，或直接搜索图库…">
+      <kbd>Esc</kbd>
+    </div>
+    <div id="command-list" class="command-list" role="listbox"></div>
+    <div class="command-foot">
+      <span><kbd>↑</kbd><kbd>↓</kbd> 选择</span>
+      <span><kbd>Enter</kbd> 执行</span>
+      <span><kbd>P</kbd> 隐私遮挡</span>
+    </div>
+  </div>
+</div>
+<button id="scroll-top-btn" class="scroll-top-btn" type="button" hidden aria-label="回到顶部" title="回到顶部">↑ 顶部</button>
+<div id="context-menu" class="context-menu" role="menu" hidden></div>
+<div class="toast" id="toast" role="status" aria-live="polite" hidden>
+  <span id="toast-message"></span>
+  <button id="toast-undo" class="quiet" type="button" hidden>撤销</button>
+</div>
+<script src="app.js?v=56" defer></script>
+</body>
+</html>

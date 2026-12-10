@@ -1,0 +1,20 @@
+{
+  "schemaVersion": 1,
+  "rulesetVersion": "2026-08-07.1",
+  "minimumOcrConfidence": 0.45,
+  "mediumTextCharacterThreshold": 60,
+  "denseTextCharacterThreshold": 180,
+  "moderateRegionThreshold": 6,
+  "manyRegionThreshold": 20,
+  "privacyKeywords": {
+    "address": ["地址", "住址", "住所", "address", "street", "road", "路", "街", "丁目", "番地"],
+    "account_identifier": ["账号", "帐号", "账户", "account", "user id", "uid", "會員番号", "会員番号"],
+    "credential": ["密码", "密碼", "password", "passcode", "验证码", "認証コード", "verification code", "secret key", "api key"],
+    "conversation": ["聊天记录", "对话", "conversation", "message", "私信", "ダイレクトメッセージ", "メッセージ"]
+  },
+  "adultKeywords": {
+    "adult_text_candidate": ["成人内容", "成人向", "色情", "裸照", "nsfw", "explicit", "porn", "hentai", "r18", "r-18", "エロ", "アダルト"],
+    "sexual_services": ["援交", "上门服务", "sexual services", "escort", "風俗", "デリヘル"],
+    "sexual_conversation": ["性暗示", "性话题", "sexting", "sexual chat", "性的な会話"]
+  }
+}

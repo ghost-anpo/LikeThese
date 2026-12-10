@@ -1,0 +1,18 @@
+#!/usr/bin/env bash
+set -u
+
+branch="$(git symbolic-ref --quiet --short HEAD 2>/dev/null || true)"
+if [[ -z "$branch" ]]; then
+    exit 0
+fi
+
+remote="$(git config --get "branch.${branch}.remote" || true)"
+if [[ -z "$remote" || "$remote" == "." ]]; then
+    remote="origin"
+fi
+
+if ! git push --quiet "$remote" "HEAD:${branch}"; then
+    printf '%s\n' "[image-library] 自动同步未完成；提交已保留在本地，请先处理远端分叉后手动 push。" >&2
+fi
+
+exit 0
