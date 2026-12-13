@@ -113,7 +113,7 @@ export function syncSpectrumRoute() {
   clearTimeout(timer);
   const active = route.view === 'spectrum';
   const controls = $('spectrum-controls');
-  if (active && controls.hidden) $('explore-nav').open = true;
+  if (active && controls.hidden && !$('sidebar').classList.contains('compact')) $('explore-nav').open = true;
   controls.hidden = !active;
   if (!active) return;
   const { spectrumMode, hue, tolerance, minPurity, spectrumType, spectrumSort } = route;

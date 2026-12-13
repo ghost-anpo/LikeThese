@@ -120,6 +120,7 @@ function syncField(id, value) {
 }
 
 export function syncDock(total = null) {
+  search.placeholder = route.mode === 'semantic' ? '描述画面或输入图片中的文字…' : '搜索文件名、截图文字或年份…';
   if (search.value.trim() !== route.q && document.activeElement !== search) search.value = route.q;
   toggle('[data-search-mode]', 'searchMode', route.mode);
   toggle('[data-type]', 'type', route.type || 'all');
@@ -168,10 +169,14 @@ export function initDock() {
     item.addEventListener('mouseenter', () => setStrip(item.dataset.flyout));
     item.querySelector('.rail-btn').addEventListener('click', () => setStrip(item.dataset.flyout));
   });
-  search.addEventListener('input', () => {
+  search.addEventListener('compositionstart', stopPendingSearch);
+  search.addEventListener('compositionend', scheduleSearch);
+  search.addEventListener('input', scheduleSearch);
+  function scheduleSearch(event) {
+    if (event.isComposing) return;
     stopPendingSearch();
     searchTimer = setTimeout(() => patch({}), 250);
-  });
+  }
   search.addEventListener('keydown', (event) => {
     if (!event.isComposing && event.key === 'Enter') patch({});
   });

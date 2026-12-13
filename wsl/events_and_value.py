@@ -48,6 +48,7 @@ def detect_trips_and_events(
     limit: int = 24,
     space: str = "all",
     include_members: bool = False,
+    visual_rating: bool = False,
 ) -> list[dict[str, Any]]:
     """Cluster GPS-tagged photos into chronological trips / life events."""
     rows = connection.execute(
@@ -117,7 +118,7 @@ def detect_trips_and_events(
     ranks = catalog.best_cover_ranks(
         connection, source_id, {
             cluster[0]["sha256"]: [item["sha256"] for item in cluster] for cluster in clusters
-        },
+        }, visual_rating=visual_rating,
     )
     events: list[dict[str, Any]] = []
     for cl in clusters:

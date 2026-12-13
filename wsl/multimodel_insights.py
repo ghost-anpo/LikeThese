@@ -6,6 +6,8 @@ import re
 import sqlite3
 from typing import Any
 
+import plugins
+
 
 AESTHETIC_HIGH = 5.5
 AESTHETIC_LOW = 4.5
@@ -18,83 +20,6 @@ def require_boolean(value: Any, field_name: str) -> bool:
     if type(value) is not bool:
         raise ValueError(f"{field_name} 必须是布尔值")
     return value
-
-
-def output_nsfw_condition(
-    level: str, asset_alias: str = "a", *,
-    exclude_gray_false_positives: bool = False,
-    include_wd_missed_nsfw: bool = False,
-    prefer_vlm_arbiter: bool = False,
-) -> str:
-    """Return the output filter using the latest successful safety results."""
-    if not re.fullmatch(r"[A-Za-z_][A-Za-z0-9_]*", asset_alias):
-        raise ValueError("图片表别名无效")
-    exclude_gray_false_positives = require_boolean(
-        exclude_gray_false_positives, "排除灰区疑似误报",
-    )
-    include_wd_missed_nsfw = require_boolean(
-        include_wd_missed_nsfw, "补入可能漏判的敏感插画",
-    )
-    prefer_vlm_arbiter = require_boolean(prefer_vlm_arbiter, "优先采用终审结论")
-    score = (
-        "CAST((SELECT json_extract(sa.result_json, '$.nsfwScore') "
-        "FROM specialized_analysis sa "
-        f"WHERE sa.source_id = {asset_alias}.source_id AND sa.sha256 = {asset_alias}.sha256 "
-        "AND sa.analysis_kind = 'nsfw_image_classifier' AND sa.status = 'succeeded' "
-        "ORDER BY sa.analyzed_at DESC, sa.id DESC LIMIT 1) AS REAL)"
-    )
-    wd = (
-        "(SELECT sa.rating FROM specialized_analysis sa "
-        f"WHERE sa.source_id = {asset_alias}.source_id AND sa.sha256 = {asset_alias}.sha256 "
-        "AND sa.analysis_kind = 'wd_tagger' AND sa.status = 'succeeded' "
-        "ORDER BY sa.analyzed_at DESC, sa.id DESC LIMIT 1)"
-    )
-    raw_nsfw = f"{score} >= 0.50"
-    gray_false_positive = f"COALESCE(({score} < 0.75 AND {wd} = 'general'), 0)"
-    wd_missed_nsfw = (
-        f"COALESCE(({score} < 0.50 AND {wd} IN ('questionable', 'explicit')), 0)"
-    )
-    effective_nsfw = raw_nsfw
-    if exclude_gray_false_positives:
-        effective_nsfw = f"({effective_nsfw}) AND NOT ({gray_false_positive})"
-    if include_wd_missed_nsfw:
-        effective_nsfw = f"({effective_nsfw}) OR ({wd_missed_nsfw})"
-
-    safe_suffix = f" AND NOT ({wd_missed_nsfw})" if include_wd_missed_nsfw else ""
-    suggestive_suffix = (
-        f" AND NOT ({gray_false_positive})" if exclude_gray_false_positives else ""
-    )
-
-    ranges = {
-        "sfw": f"{score} IS NOT NULL AND NOT ({effective_nsfw})",
-        "nsfw": effective_nsfw,
-        "safe": f"{score} < 0.20{safe_suffix}",
-        "low": f"{score} >= 0.20 AND {score} < 0.50{safe_suffix}",
-        "suggestive": f"{score} >= 0.50 AND {score} < 0.75{suggestive_suffix}",
-        "moderate": f"{score} >= 0.75 AND {score} < 0.90",
-        "explicit": f"{score} >= 0.90",
-        "nsfw_high": f"{score} >= 0.75",
-        "unscored": f"{score} IS NULL",
-    }
-    fallback = ranges.get(level, "")
-    if not prefer_vlm_arbiter or not fallback:
-        return fallback
-    verdict = (
-        "(SELECT sa.rating FROM specialized_analysis sa "
-        f"WHERE sa.source_id = {asset_alias}.source_id AND sa.sha256 = {asset_alias}.sha256 "
-        "AND sa.analysis_kind = 'vlm_safety_arbiter' AND sa.status = 'succeeded' "
-        "ORDER BY sa.analyzed_at DESC, sa.id DESC LIMIT 1)"
-    )
-    vlm_ranges = {
-        "sfw": (1, 0, 0), "nsfw": (0, 1, 1),
-        "safe": (1, 0, 0), "suggestive": (0, 1, 0),
-        "explicit": (0, 0, 1), "nsfw_high": (0, 0, 1),
-    }
-    safe, suggestive, explicit = vlm_ranges.get(level, (0, 0, 0))
-    return (
-        f"CASE {verdict} WHEN 'safe' THEN {safe} WHEN 'suggestive' THEN {suggestive} "
-        f"WHEN 'explicit' THEN {explicit} ELSE ({fallback}) END"
-    )
 
 
 def _latest_value(
@@ -120,24 +45,123 @@ def rating_space(rating: str) -> str:
     return scopes[rating]
 
 
-def visual_risk_sql(alias: str) -> str:
-    """Manual override, otherwise the higher of the two latest visual votes."""
-    def latest(kind: str, field: str, mild: tuple[str, ...], private: tuple[str, ...]) -> str:
-        verdict = f"lower(COALESCE(NULLIF(sa.rating, ''), json_extract(sa.result_json, '$.{field}')))"
-        choices = " ".join(f"WHEN '{label}' THEN {level}"
-                           for labels, level in ((mild, 1), (private, 2)) for label in labels)
-        return f"""COALESCE((SELECT CASE {verdict} {choices} ELSE 0 END
-            FROM specialized_analysis sa
-            WHERE sa.source_id = {alias}.source_id AND sa.sha256 = {alias}.sha256
-              AND sa.analysis_kind = '{kind}' AND sa.status = 'succeeded'
-            ORDER BY sa.analyzed_at DESC, sa.id DESC LIMIT 1), 0)"""
+# Pictures no visual model has rated yet (just imported, or never analysed) follow a setting:
+# 默认可见 counts them as safe, 默认隐私 as private, until a model or the user rates them.
+unrated_visible = True
 
-    blue_eye = latest("nsfw_blue_eye_classifier", "label", ("suggestive",), ("explicit",))
-    wd = latest("wd_tagger", "rating", ("sensitive",), ("questionable", "explicit"))
+
+def rating_level_sql(plugin, alias: str) -> str:
+    """Read the latest successful plugin verdict, or -1 when absent."""
+    def literal(value: str) -> str:
+        return "'" + value.replace("'", "''") + "'"
+
+    mapping = plugin["rating"]
+    if "score_field" in mapping:
+        path = literal("$." + mapping["score_field"])
+        score = f"CAST(json_extract(sa.result_json, {path}) AS REAL)"
+        verdict = f"""CASE
+            WHEN {score} >= {float(mapping["score_private"])} THEN 2
+            WHEN {score} >= {float(mapping["score_mild"])} THEN 1 ELSE 0 END"""
+    else:
+        path = literal("$." + mapping["field"])
+        label = f"lower(COALESCE(NULLIF(sa.rating, ''), json_extract(sa.result_json, {path})))"
+        choices = " ".join(f"WHEN {literal(value)} THEN {level}"
+                           for key, level in (("mild", 1), ("private", 2)) for value in mapping[key])
+        verdict = f"CASE {label} {choices} ELSE 0 END" if choices else "0"
+    results = plugin["results"]
+    return f"""COALESCE((SELECT {verdict}
+        FROM specialized_analysis sa
+        WHERE sa.source_id = {alias}.source_id AND sa.sha256 = {alias}.sha256
+          AND sa.analysis_kind = {literal(results["analysis_kind"])}
+          AND sa.model_id = {literal(results["model_id"])} AND sa.status = 'succeeded'
+        ORDER BY sa.analyzed_at DESC, sa.id DESC LIMIT 1), -1)"""
+
+
+def visual_risk_sql(alias: str, *, require_rating: bool = False) -> str:
+    """Use the manual override or the strictest current plugin vote."""
+    votes = [rating_level_sql(plugin, alias) for plugin in plugins.rating_plugins()]
+    allow_unknown = unrated_visible and not require_rating
+    if not votes:
+        risk = "0" if allow_unknown else "2"
+    elif allow_unknown:
+        risk = f"MAX({', '.join(votes)}, 0)"
+    else:
+        # Map -1 (no vote) to 2 without changing any actual verdict.
+        risk = f"(MAX({', '.join(votes)}, -1) + 3) % 3"
     return f"""COALESCE((SELECT CASE mp.tag WHEN 'normal' THEN 0
                               WHEN 'nsfw' THEN 2 WHEN 'private_self' THEN 2 END
         FROM manual_privacy_state mp WHERE mp.source_id = {alias}.source_id
-          AND mp.sha256 = {alias}.sha256), MAX({blue_eye}, {wd}))"""
+          AND mp.sha256 = {alias}.sha256), {risk})"""
+
+
+def rating_vote_ctes(model_ids: list[str]) -> str:
+    """Share the eligible hashes and pattern encoding between counts and review."""
+    manifests = {id: plugin for id, plugin in plugins.all_plugins().items() if plugin["capability"] == "rating"}
+    columns = [f"level_{index}" for index in range(len(model_ids))]
+    levels = ", ".join(
+        f"{rating_level_sql(manifests[id], 'a')} AS {column}"
+        for id, column in zip(model_ids, columns)
+    )
+    covered = " AND ".join(f"{column} >= 0" for column in columns)
+    sensitive = [f"({column} >= 1)" for column in columns]
+    return f"""rating_levels AS MATERIALIZED (
+        SELECT a.source_id, a.sha256, {levels}
+        FROM (
+            SELECT DISTINCT source_id, sha256 FROM assets
+            WHERE source_id = ? AND state = 'active' AND media_kind = 'image'
+        ) a
+    ), rating_votes AS (
+        SELECT source_id, sha256, {" || ',' || ".join(sensitive)} AS pattern,
+               {" + ".join(sensitive)} AS sensitive_count
+        FROM rating_levels WHERE {covered}
+    )"""
+
+
+def build_rating_compare(
+    connection: sqlite3.Connection, source_id: int, model_ids: list[str], rule: str,
+) -> dict[str, Any]:
+    model_count = len(model_ids)
+    minimum = {"any": 1, "majority": model_count // 2 + 1, "all": model_count}[rule]
+    verdicts = [f"substr(pattern, {2 * index + 1}, 1) = '1'" for index in range(model_count)]
+    verdicts.append(f"sensitive_count >= {minimum}")
+    columns = ("sensitive", "falsePositive", "falseNegative")
+    summaries = ", ".join(f"""
+        COALESCE(SUM(count) FILTER (WHERE {verdict}), 0) AS sensitive_{index},
+        COALESCE(SUM(normal) FILTER (WHERE {verdict}), 0) AS falsePositive_{index},
+        COALESCE(SUM(private) FILTER (WHERE NOT ({verdict})), 0) AS falseNegative_{index}
+    """ for index, verdict in enumerate(verdicts))
+    result = connection.execute(
+        f"""
+        WITH {rating_vote_ctes(model_ids)}, pattern_counts AS (
+            SELECT v.pattern, v.sensitive_count, COUNT(*) AS count,
+                   COUNT(*) FILTER (WHERE mp.tag = 'normal') AS normal,
+                   COUNT(*) FILTER (WHERE mp.tag IN ('nsfw', 'private_self')) AS private
+            FROM rating_votes v LEFT JOIN manual_privacy_state mp
+              ON mp.source_id = v.source_id AND mp.sha256 = v.sha256
+            GROUP BY v.pattern, v.sensitive_count
+        ), summary AS (
+            SELECT COALESCE(SUM(count), 0) AS total, COALESCE(SUM(normal + private), 0) AS labelled, {summaries}
+            FROM pattern_counts
+        )
+        SELECT summary.*, pattern, count, normal + private AS pattern_labelled
+        FROM summary LEFT JOIN pattern_counts ON 1 = 1
+        ORDER BY sensitive_count BETWEEN 1 AND {model_count - 1} DESC, count DESC, pattern
+        """,
+        (source_id,),
+    ).fetchall()
+    summary = result[0]
+    return {
+        "total": summary["total"],
+        "labelled": summary["labelled"],
+        "rows": [
+            {"id": id, **{name: summary[f"{name}_{index}"] for name in columns}}
+            for index, id in enumerate([*model_ids, "combined"])
+        ],
+        "patterns": [
+            {"pattern": row["pattern"], "count": row["count"], "labelled": row["pattern_labelled"]}
+            for row in result if row["pattern"] is not None
+        ],
+    }
 
 
 def ocr_privacy_sql(alias: str) -> str:

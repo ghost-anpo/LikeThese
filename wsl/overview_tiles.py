@@ -48,55 +48,74 @@ def sheet_path(cache_root, source_id, space, shape, size, sheet):
     return Path(cache_root) / f"{shape}-{size}" / f"{source_id}-{space}-{sheet}.jpg"
 
 
-def build_sheet(db, source_id, space, shape, size, sheet, allowed, thumbnails, cache_root, cancel=None):
-    """Cut one sheet (or reuse the cached one when its pictures and their thumbnails are unchanged).
+def build_sheet(db, source_id, space, shape, size, sheet, allowed, thumbnails, cache_root, cancel=None,
+                *, read_bytes=False, store=None):
+    """Reuse a complete sheet while its permitted content hashes and positions match.
 
     `cancel` (an Event) abandons the sheet half way without writing anything; returns (None, signature).
     """
     width, height, columns = SHEETS[shape][size]
     count = columns * columns
     rows = db.execute("""
-        SELECT tile, sha256 FROM (
-            SELECT sha256, min(id) AS tile FROM assets WHERE source_id=? AND state='active' GROUP BY sha256
-        ) WHERE tile >= ? AND tile < ? ORDER BY tile
+        SELECT a.id, a.sha256 FROM assets a NOT INDEXED
+        WHERE a.source_id=? AND a.state='active' AND a.id >= ? AND a.id < ?
+          AND NOT EXISTS (SELECT 1 FROM assets earlier
+                          WHERE earlier.source_id=a.source_id AND earlier.state='active'
+                            AND earlier.sha256=a.sha256 AND earlier.id<a.id)
+        ORDER BY a.id
     """, (source_id, sheet * count, (sheet + 1) * count)).fetchall()
     cells = {tile - sheet * count: sha for tile, sha in rows if allowed is None or sha in allowed}
-    present = {cell: (Path(thumbnails) / f"{sha}.jpg").is_file() for cell, sha in cells.items()}
-    signature = hashlib.sha256(json.dumps(sorted((cell, cells[cell], present[cell]) for cell in cells))
-                               .encode()).hexdigest()
+
+    def stamp(missing):
+        return hashlib.sha256(json.dumps([(cell, sha, cell not in missing)
+                                          for cell, sha in cells.items()]).encode()).hexdigest()
+
+    signature = stamp(())
     target = sheet_path(cache_root, source_id, space, shape, size, sheet)
     marker = target.with_suffix(".sig")
     with _locks_guard:
         lock = _locks.setdefault(str(target), threading.Lock())
     with lock:
-        if target.is_file() and marker.is_file() and marker.read_text() == signature:
-            return target, signature
+        # Keep the read under the same lock as the signature check. A concurrent
+        # warmer may have a different rating snapshot for this same path.
+        cached = marker.read_text() if target.is_file() and marker.is_file() else None
+        if cached == signature:
+            return target.read_bytes() if read_bytes else target, signature
+        medium = store.cached(cells.values(), shape, "m") if store else {}
+        missing = {cell for cell, sha in cells.items()
+                   if sha not in medium and not (Path(thumbnails) / f"{sha}.jpg").is_file()}
+        if missing:
+            signature = stamp(missing)
+            if cached == signature:
+                return target.read_bytes() if read_bytes else target, signature
         canvas = Image.new("RGB", (width * columns, height * columns), BACKGROUND)
         for painted, (cell, sha) in enumerate(cells.items()):
             if cancel is not None and painted % 64 == 0 and cancel.is_set():
                 return None, signature
-            if not present[cell]:
+            if cell in missing:
                 continue
-            with Image.open(Path(thumbnails) / f"{sha}.jpg") as picture:
+            source = BytesIO(medium[sha]) if sha in medium else Path(thumbnails) / f"{sha}.jpg"
+            with Image.open(source) as picture:
                 picture.draft("RGB", (width * 2, height * 2))
                 tile = ImageOps.fit(picture.convert("RGB"), (width, height), Image.BILINEAR)
             canvas.paste(tile, ((cell % columns) * width, (cell // columns) * height))
         target.parent.mkdir(parents=True, exist_ok=True)
         staged = target.with_suffix(".tmp")
         canvas.save(staged, "JPEG", quality=82, optimize=True)
+        marker.unlink(missing_ok=True)
         staged.replace(target)
         marker.write_text(signature)
-        return target, signature
+        return target.read_bytes() if read_bytes else target, signature
 
 
-def prewarm(connect, source_id, space, allowed, thumbnails, cache_root):
+def prewarm(connect, source_id, space, allowed, thumbnails, cache_root, store):
     """Cut every small sheet of a library in the background, so the densest zoom opens complete."""
     with closing(connect()) as db:
         numbers = sorted(set(tile_numbers(db, source_id).values()))
         for shape in SHEETS:
             count = per_sheet(shape, "s")
             for sheet in sorted({number // count for number in numbers}):
-                build_sheet(db, source_id, space, shape, "s", sheet, allowed, thumbnails, cache_root)
+                build_sheet(db, source_id, space, shape, "s", sheet, allowed, thumbnails, cache_root, store=store)
 
 
 def _jpeg(picture, width, height):
@@ -155,21 +174,24 @@ class TileStore:
         with closing(self._connect()) as db:
             return {row[0] for row in db.execute("SELECT sha256 FROM tiles WHERE shape=? AND size=?", (shape, size))}
 
-    def fetch(self, shas, shape, size, thumbnails):
-        """Tiles for these pictures; the ones not cut yet are cut from their thumbnails now and kept."""
+    def cached(self, shas, shape, size):
         with closing(self._connect()) as db:
-            found = dict(db.execute("""
+            return dict(db.execute("""
                 SELECT t.sha256, t.jpeg FROM json_each(?) wanted
                 JOIN tiles t ON t.sha256=wanted.value AND t.shape=? AND t.size=?
             """, (json.dumps(list(shas)), shape, size)))
-            made = {}
-            for sha in shas:
-                if sha not in found and (jpeg := cut_tile(thumbnails, sha, shape, size)) is not None:
-                    made[sha] = jpeg
-            if made:
-                with db:
-                    db.executemany("INSERT OR REPLACE INTO tiles VALUES (?,?,?,?)",
-                                   [(sha, shape, size, jpeg) for sha, jpeg in made.items()])
+
+    def fetch(self, shas, shape, size, thumbnails):
+        """Tiles for these pictures; the ones not cut yet are cut from their thumbnails now and kept."""
+        found = self.cached(shas, shape, size)
+        made = {}
+        for sha in shas:
+            if sha not in found and (jpeg := cut_tile(thumbnails, sha, shape, size)) is not None:
+                made[sha] = jpeg
+        if made:
+            with closing(self._connect()) as db, db:
+                db.executemany("INSERT OR REPLACE INTO tiles VALUES (?,?,?,?)",
+                               [(sha, shape, size, jpeg) for sha, jpeg in made.items()])
         return {**found, **made}
 
     def complete(self):

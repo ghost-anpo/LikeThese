@@ -87,11 +87,8 @@ class ManualPrivacyLevelsTests(unittest.TestCase):
     def mark(self, sha, tag):
         return self.request(f"/api/items/{sha}/privacy", {"tag": tag})
 
-    def test_migrates_legacy_constraints_and_preserves_rows_and_indexes(self):
+    def test_reopen_preserves_rows_and_indexes(self):
         sha = self.asset(1)
-        self.db.executescript("DROP TABLE manual_privacy_state; DROP TABLE manual_privacy_history;")
-        catalog.migrate_schema_v16_to_v17(self.db)
-        self.db.execute(f"PRAGMA user_version = {catalog.SCHEMA_VERSION}")
         self.db.execute("CREATE INDEX custom_privacy_tag_idx ON manual_privacy_state(tag)")
         self.db.execute("INSERT INTO manual_privacy_state VALUES (1, ?, 'private_self', 'manual', 'old')", (sha,))
         self.db.execute(

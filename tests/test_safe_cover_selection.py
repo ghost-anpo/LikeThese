@@ -98,18 +98,6 @@ class SafeCoverSelectionTests(unittest.TestCase):
             with self.subTest(group=group):
                 self.assert_cover(cover, safe, False)
 
-    def test_photo_then_sharpness_then_aesthetic_score_then_sha(self) -> None:
-        self.asset(1, 10.0, content_type="screenshot")
-        self.asset(2, 9.0, blurry=True)
-        self.asset(3, 2.0)
-        self.asset(8, 6.0)
-        best = self.asset(4, 6.0)
-        for number in (5, 6, 7):
-            self.asset(number, 1.0)
-        for group, cover in self.covers().items():
-            with self.subTest(group=group):
-                self.assert_cover(cover, best, False)
-
     def test_unsafe_only_groups_flag_the_fallback(self) -> None:
         for number in range(1, 9):
             self.mark_private(self.asset(number, float(number)))

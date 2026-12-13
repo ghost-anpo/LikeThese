@@ -8,6 +8,7 @@ from pathlib import Path
 import re
 import shutil
 import sqlite3
+import sys
 import uuid
 
 import catalog
@@ -35,8 +36,15 @@ def _matches(path, sha):
 
 
 def _rename_noreplace(source, target):
-    rename = ctypes.CDLL(None, use_errno=True).renameat2
-    result = rename(-100, os.fsencode(source), -100, os.fsencode(target), 1)
+    if os.name == "nt":
+        os.rename(source, target)
+        return
+    libc = ctypes.CDLL(None, use_errno=True)
+    if sys.platform == "darwin":
+        rename_excl = 0x00000004
+        result = libc.renamex_np(os.fsencode(source), os.fsencode(target), rename_excl)
+    else:
+        result = libc.renameat2(-100, os.fsencode(source), -100, os.fsencode(target), 1)
     if result:
         code = ctypes.get_errno()
         raise OSError(code, os.strerror(code), str(target))
@@ -54,7 +62,9 @@ def _transfer(source, target, sha, operation_id):
         _rename_noreplace(source, target)
         return
     except OSError as error:
-        if error.errno not in (errno.EXDEV, errno.EINVAL, errno.ENOSYS, errno.EOPNOTSUPP):
+        if getattr(error, "winerror", None) != 17 and error.errno not in (
+            errno.EXDEV, errno.EINVAL, errno.ENOSYS, errno.EOPNOTSUPP,
+        ):
             raise
     # Publish a complete copy by linking it into place on the destination
     # filesystem. The retained link proves ownership if the move is interrupted.
@@ -69,6 +79,8 @@ def _transfer(source, target, sha, operation_id):
     if not _matches(staged, sha):
         raise ValueError("复制文件的 SHA-256 校验失败")
     os.link(staged, target)
+    if not _matches(source, sha):
+        raise ValueError("复制期间原文件已变化，已保留两份文件")
     source.unlink()
     staged.unlink()
 
@@ -77,21 +89,6 @@ class ProjectTrash:
     def __init__(self, store, default_root=None):
         self.store = store
         self.default_root = local_path(str(default_root or Path.home() / ".local/share/image-library/trash"))
-        with closing(store.connect()) as db:
-            db.executescript("""
-                CREATE TABLE IF NOT EXISTS project_preferences (key TEXT PRIMARY KEY, value TEXT NOT NULL);
-                CREATE TABLE IF NOT EXISTS trash_items (
-                    id INTEGER PRIMARY KEY, batch_id TEXT NOT NULL,
-                    source_id INTEGER NOT NULL REFERENCES sources(id),
-                    asset_id INTEGER, sha256 TEXT NOT NULL,
-                    source_root TEXT NOT NULL, original_relative_path TEXT NOT NULL,
-                    original_path TEXT NOT NULL, trash_path TEXT NOT NULL UNIQUE, trash_root TEXT NOT NULL,
-                    size_bytes INTEGER NOT NULL, reason TEXT NOT NULL, moved_at TEXT NOT NULL,
-                    state TEXT NOT NULL CHECK (state IN ('moving','trashed','restoring','restored','emptying','emptied')),
-                    updated_at TEXT NOT NULL, error TEXT
-                );
-                CREATE INDEX IF NOT EXISTS trash_items_source_state_idx ON trash_items(source_id, state);
-            """)
 
     def root(self, db=None):
         if db is None:
@@ -204,11 +201,11 @@ class ProjectTrash:
                 db.executemany("UPDATE trash_items SET state=?, error=NULL WHERE id=?", [(action, item) for item in ids])
             return self._finish(db, source_id, action, ids=ids)
 
-    def recover(self, source_id):
+    def recover(self, source_id, *, batch=None):
         result = {"updated": 0, "errors": []}
         with closing(self.store.connect()) as db:
             for state in ("moving", "restoring", "emptying"):
-                current = self._finish(db, source_id, state, recovering=True)
+                current = self._finish(db, source_id, state, batch=batch, recovering=True)
                 result["updated"] += current["updated"]
                 result["errors"].extend(current["errors"])
         return result

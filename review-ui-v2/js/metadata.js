@@ -94,10 +94,13 @@ function captureDate(item, tags) {
   const match = /^(\d{4})[:-](\d{2})[:-](\d{2})(?:[ T](\d{2}:\d{2}:\d{2})(?:\.\d+)?)?(Z|[+-]\d{2}:?\d{2})?$/.exec(taken ?? '');
   if (!match || match[1] === '0000') return '';
   const [, year, month, day, time, embeddedOffset] = match;
+  const fraction = tags.SubsecTimeOriginal || tags.SubSecTimeOriginal
+    || /[T ]\d{2}:\d{2}:\d{2}\.(\d+)/.exec(taken)?.[1];
+  const clock = time && /^\d{1,9}$/.test(fraction || '') ? time + '.' + fraction : time;
   const offset = tags.OffsetTimeOriginal || embeddedOffset;
   const zone = offset === 'Z' ? 'UTC' : /^[+-]\d{2}:?\d{2}$/.test(offset ?? '')
     ? 'UTC' + offset.replace(/^([+-]\d{2})(\d{2})$/, '$1:$2') : '时区未记录';
-  return [year + '-' + month + '-' + day, time, zone].filter(Boolean).join(' ');
+  return [year + '-' + month + '-' + day, clock, zone].filter(Boolean).join(' ');
 }
 
 export function fileModifiedDate(item) {
@@ -147,7 +150,7 @@ export function photographyDetails(item, tags = {}) {
   const elevation = altitude == null ? '' : rounded((tags.GPSAltitudeRef === '1' || tags.GPSAltitudeRef === "b'\\x01'")
     ? -Math.abs(altitude) : altitude) + ' m';
   const focalText = [equivalent > 0 && '等效 ' + rounded(equivalent) + ' mm',
-    focal > 0 && '物理 ' + rounded(focal) + ' mm'].filter(Boolean).join(' / ');
+    focal > 0 && '物理 ' + rounded(focal, 3) + ' mm'].filter(Boolean).join(' / ');
   const exposure = exposurePrograms[read('ExposureProgram')]
     || ['自动曝光', '手动', '包围曝光'][read('ExposureMode')];
   return {
@@ -160,8 +163,8 @@ export function photographyDetails(item, tags = {}) {
       iso > 0 && 'ISO ' + Math.round(iso)].filter(Boolean).join(' · '),
     fields: [
       ['相机 / 设备', model], ['来源应用', meta.source_app || item.sourceApp],
-      ['设备来源', meta.apple_device_hint], ['入库时间', meta.added_date?.replace('T', ' ')],
-      ['原相册', appleAlbums(meta.apple_albums_json)],
+      ['设备来源', meta.apple_device_hint, 'private-metadata'], ['入库时间', meta.added_date?.replace('T', ' ')],
+      ['原相册', appleAlbums(meta.apple_albums_json), 'private-metadata'],
       ['源设备收藏', meta.apple_favorite === 1 ? '已收藏' : ''],
       ['镜头型号', lens], ['焦距', focalText],
       ['数码变焦', zoom > 0 && rounded(zoom, 2) !== 1 ? rounded(zoom, 2) + '×' : ''],

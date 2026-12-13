@@ -10,17 +10,19 @@ from __future__ import annotations
 
 import argparse
 from concurrent.futures import ThreadPoolExecutor
+from contextlib import closing
 from datetime import datetime, timezone
 import json
 import os
 from pathlib import Path
+from rendered_pixels import visible_pixels
 import sqlite3
 import sys
 import time
 from typing import Any
 
 import numpy as np
-from PIL import Image, ImageOps
+from PIL import Image
 
 try:
     import pillow_heif
@@ -29,6 +31,10 @@ except Exception:
     pass
 
 import catalog
+import catalog_schema
+from library_scope import worker_connection
+from platform_compat import default_data_root, onnx_providers, worker_model_root
+from worker_handoff import ResultBatches
 import hq_cache
 import timing_events
 
@@ -48,46 +54,8 @@ def now_iso() -> str:
 
 def ensure_face_tables(connection: sqlite3.Connection) -> None:
     connection.executescript(
-        """
-        CREATE TABLE IF NOT EXISTS face_clusters (
-            id INTEGER PRIMARY KEY AUTOINCREMENT,
-            source_id INTEGER NOT NULL REFERENCES sources(id),
-            name TEXT NOT NULL,
-            is_named INTEGER NOT NULL DEFAULT 0,
-            face_count INTEGER NOT NULL DEFAULT 0,
-            cover_face_id INTEGER,
-            centroid BLOB,
-            updated_at TEXT NOT NULL
-        );
-        CREATE TABLE IF NOT EXISTS face_cluster_pending (
-            source_id INTEGER PRIMARY KEY REFERENCES sources(id),
-            generation INTEGER NOT NULL
-        );
-        CREATE INDEX IF NOT EXISTS face_clusters_source_idx
-            ON face_clusters(source_id, face_count DESC);
-
-        CREATE TABLE IF NOT EXISTS face_detections (
-            id INTEGER PRIMARY KEY AUTOINCREMENT,
-            source_id INTEGER NOT NULL REFERENCES sources(id),
-            sha256 TEXT NOT NULL,
-            face_index INTEGER NOT NULL,
-            bbox_json TEXT NOT NULL,
-            det_score REAL NOT NULL,
-            age INTEGER,
-            gender TEXT,
-            embedding BLOB NOT NULL,
-            crop_relpath TEXT NOT NULL DEFAULT '',
-            cluster_id INTEGER REFERENCES face_clusters(id) ON DELETE SET NULL,
-            updated_at TEXT NOT NULL,
-            UNIQUE(source_id, sha256, face_index)
-        );
-        CREATE INDEX IF NOT EXISTS face_detections_source_sha_idx
-            ON face_detections(source_id, sha256);
-        CREATE INDEX IF NOT EXISTS face_detections_source_cluster_idx
-            ON face_detections(source_id, cluster_id);
-        """
+        catalog_schema.FACES
     )
-    catalog.ensure_face_cluster_preferences(connection)
 
 
 def _resolve_image_path(row: dict[str, Any], preview_root: str) -> Path | None:
@@ -110,7 +78,7 @@ def _decode_bgr(row: dict[str, Any], preview_root: str, max_side: int = 960) -> 
         return row, None, "源文件或预览图不存在"
     try:
         with Image.open(path) as img:
-            img = ImageOps.exif_transpose(img).convert("RGB")
+            img = visible_pixels(img)
             w, h = img.size
             if max(w, h) > max_side:
                 scale = max_side / float(max(w, h))
@@ -118,6 +86,8 @@ def _decode_bgr(row: dict[str, Any], preview_root: str, max_side: int = 960) -> 
             rgb = np.asarray(img)
             bgr = cv2.cvtColor(rgb, cv2.COLOR_RGB2BGR)
             return row, bgr, None
+    except Image.DecompressionBombError:
+        return row, None, timing_events.IMAGE_TOO_LARGE
     except Exception as exc:
         return row, None, f"解码失败: {exc}"
 
@@ -315,10 +285,21 @@ def run_clustering(
     return {"faces": len(rows), "clusters": cluster_count}
 
 
+
+def cluster_pending_faces(database, source_identity):
+    with closing(sqlite3.connect(database, timeout=30)) as db:
+        db.row_factory = sqlite3.Row
+        db.execute("PRAGMA foreign_keys=ON")
+        source_id = catalog.get_source_id(db, source_identity)
+        if db.execute("SELECT 1 FROM face_cluster_pending WHERE source_id=?", (source_id,)).fetchone():
+            return run_clustering(db, source_id)
+    return None
+
+
 def run_analyze(args: argparse.Namespace) -> int:
-    connection, _ = catalog.connect_database(args.database)
+    connection = worker_connection(args.database, readonly=True)
+    results = ResultBatches(connection, args.worker_run, ("specialized_analysis", "face_detections"))
     try:
-        ensure_face_tables(connection)
         source_row = connection.execute(
             "SELECT id, linux_root FROM sources WHERE identity = ?",
             (args.source_identity,),
@@ -328,21 +309,11 @@ def run_analyze(args: argparse.Namespace) -> int:
             return 1
         source_id = int(source_row["id"])
 
-        if args.cluster_only:
-            stats = run_clustering(connection, source_id, eps=args.eps, min_samples=args.min_samples)
-            print(f"Face clustering complete: faces={stats['faces']}; clusters={stats['clusters']}", flush=True)
-            return 0
-
         candidates = _select_candidates(
             connection, source_id, args.limit, args.force, args.scope, args.classification, args.photos_only,
         )
         total = len(candidates)
-        pending_clusters = connection.execute(
-            "SELECT 1 FROM face_cluster_pending WHERE source_id = ?", (source_id,),
-        ).fetchone() is not None
         if total == 0:
-            if pending_clusters:
-                run_clustering(connection, source_id, eps=args.eps, min_samples=args.min_samples)
             print("Face scan: 0 pending item(s).", flush=True)
             return 0
 
@@ -366,17 +337,18 @@ def run_analyze(args: argparse.Namespace) -> int:
         app = FaceAnalysis(
             name="buffalo_l",
             root=str(model_dir),
-            providers=["CUDAExecutionProvider", "CPUExecutionProvider"],
+            providers=onnx_providers(ort),
         )
         app.prepare(ctx_id=0, det_size=(640, 640), det_thresh=float(args.det_thresh))
+        provider = app.det_model.session.get_providers()[0]
         load_sec = time.perf_counter() - t_load
         timing_events.emit(
             type="stage", task="face-scan", analysisKind=ANALYSIS_KIND,
-            modelId=MODEL_ID, modelRevision=MODEL_REVISION, provider="CUDAExecutionProvider",
+            modelId=MODEL_ID, modelRevision=MODEL_REVISION, provider=provider,
             stage="load", state="end", seconds=round(load_sec, 4),
         )
         print(
-            f"Face scan: {total} item(s); {MODEL_ID}; workers={args.workers}; "
+            f"Face scan: {total} item(s); {MODEL_ID}; provider={provider}; workers={args.workers}; "
             f"pace-ms={args.pace_ms}; det-thresh={args.det_thresh}; source is read-only",
             flush=True,
         )
@@ -385,7 +357,6 @@ def run_analyze(args: argparse.Namespace) -> int:
         failed = 0
         faces_found = 0
         processed = 0
-        faces_changed = pending_clusters
         workers = max(1, int(args.workers))
         pace_sec = max(0.0, float(args.pace_ms) / 1000.0)
         chunk_size = max(8, workers * 4)
@@ -399,31 +370,32 @@ def run_analyze(args: argparse.Namespace) -> int:
                 for row, bgr, err in decoded:
                     t_item = time.perf_counter()
                     sha = str(row["sha256"])
+                    if err == timing_events.IMAGE_TOO_LARGE:
+                        timing_events.skip_large_image(sha)
+                        processed += 1
+                        continue
                     if err or bgr is None:
                         failed += 1
                         processed += 1
-                        connection.execute(
-                            """
-                            INSERT INTO specialized_analysis (
-                                source_id, sha256, analysis_kind, model_id, model_revision,
-                                preprocessing_version, result_schema_version, provider,
-                                status, error, result_json, analyzed_at
-                            ) VALUES (?, ?, ?, ?, ?, 1, 1, 'CUDAExecutionProvider', 'error', ?, '{}', ?)
-                            ON CONFLICT(source_id, sha256, model_id, model_revision, preprocessing_version) DO UPDATE SET
-                                analysis_kind=excluded.analysis_kind,
-                                status='error', error=excluded.error,
-                                analyzed_at=excluded.analyzed_at
-                            """,
-                            (source_id, sha, ANALYSIS_KIND, MODEL_ID, MODEL_REVISION, err or "decode failed", now),
-                        )
+                        with results.writing():
+                            results.db.execute(
+                                """
+                                INSERT INTO specialized_analysis (
+                                    source_id, sha256, analysis_kind, model_id, model_revision,
+                                    preprocessing_version, result_schema_version, provider,
+                                    status, error, result_json, analyzed_at
+                                ) VALUES (?, ?, ?, ?, ?, 1, 1, ?, 'error', ?, '{}', ?)
+                                ON CONFLICT(source_id, sha256, analysis_kind, model_id, model_revision, preprocessing_version) DO UPDATE SET
+                                    analysis_kind=excluded.analysis_kind, provider=excluded.provider,
+                                    status='error', error=excluded.error,
+                                    analyzed_at=excluded.analyzed_at
+                                """,
+                                (source_id, sha, ANALYSIS_KIND, MODEL_ID, MODEL_REVISION, provider,
+                                 err or "decode failed", now),
+                            )
                         continue
 
                     faces = app.get(bgr)
-                    prior_faces = connection.execute(
-                        "SELECT face_index, bbox_json, det_score, age, gender, embedding, crop_relpath "
-                        "FROM face_detections WHERE source_id = ? AND sha256 = ? ORDER BY face_index",
-                        (source_id, sha),
-                    ).fetchall()
                     detection_rows = []
                     face_summaries = []
                     h, w = bgr.shape[:2]
@@ -459,43 +431,34 @@ def run_analyze(args: argparse.Namespace) -> int:
                         })
                         faces_found += 1
 
-                    if [tuple(row) for row in prior_faces] != detection_rows:
-                        connection.execute(
-                            "DELETE FROM face_detections WHERE source_id = ? AND sha256 = ?",
-                            (source_id, sha),
-                        )
-                        connection.executemany(
+                    with results.writing():
+                        results.db.executemany(
                             """INSERT INTO face_detections (
                                 source_id, sha256, face_index, bbox_json, det_score,
                                 age, gender, embedding, crop_relpath, updated_at
                             ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?)""",
                             [(source_id, sha, *row, now) for row in detection_rows],
                         )
-                        connection.execute(
-                            """INSERT INTO face_cluster_pending VALUES (?, 1)
-                               ON CONFLICT(source_id) DO UPDATE SET generation = generation + 1""",
-                            (source_id,),
-                        )
-                        faces_changed = True
 
-                    payload = {
-                        "faceCount": len(face_summaries),
-                        "faces": face_summaries,
-                    }
-                    connection.execute(
-                        """
-                        INSERT INTO specialized_analysis (
-                            source_id, sha256, analysis_kind, model_id, model_revision,
-                            preprocessing_version, result_schema_version, provider,
-                            status, error, result_json, analyzed_at
-                        ) VALUES (?, ?, ?, ?, ?, 1, 1, 'CUDAExecutionProvider', 'succeeded', '', ?, ?)
-                        ON CONFLICT(source_id, sha256, model_id, model_revision, preprocessing_version) DO UPDATE SET
-                            analysis_kind=excluded.analysis_kind,
-                            status='succeeded', error='', result_json=excluded.result_json,
-                            analyzed_at=excluded.analyzed_at
-                        """,
-                        (source_id, sha, ANALYSIS_KIND, MODEL_ID, MODEL_REVISION, json.dumps(payload, ensure_ascii=False), now),
-                    )
+                        payload = {
+                            "faceCount": len(face_summaries),
+                            "faces": face_summaries,
+                        }
+                        results.db.execute(
+                            """
+                            INSERT INTO specialized_analysis (
+                                source_id, sha256, analysis_kind, model_id, model_revision,
+                                preprocessing_version, result_schema_version, provider,
+                                status, error, result_json, analyzed_at
+                            ) VALUES (?, ?, ?, ?, ?, 1, 1, ?, 'succeeded', '', ?, ?)
+                            ON CONFLICT(source_id, sha256, analysis_kind, model_id, model_revision, preprocessing_version) DO UPDATE SET
+                                analysis_kind=excluded.analysis_kind, provider=excluded.provider,
+                                status='succeeded', error='', result_json=excluded.result_json,
+                                analyzed_at=excluded.analyzed_at
+                            """,
+                            (source_id, sha, ANALYSIS_KIND, MODEL_ID, MODEL_REVISION, provider,
+                             json.dumps(payload, ensure_ascii=False), now),
+                        )
                     succeeded += 1
                     processed += 1
                     item_sec = time.perf_counter() - t_item
@@ -503,33 +466,31 @@ def run_analyze(args: argparse.Namespace) -> int:
                         print(f"[{processed}/{total}] {sha[:12]} faces={len(face_summaries)}", flush=True)
                     timing_events.emit(
                         type="item", task="face-scan", analysisKind=ANALYSIS_KIND,
-                        modelId=MODEL_ID, modelRevision=MODEL_REVISION, provider="CUDAExecutionProvider",
+                        modelId=MODEL_ID, modelRevision=MODEL_REVISION, provider=provider,
                         index=processed, total=total, status="succeeded",
                         unit="processing", seconds=round(item_sec, 4),
                     )
                     if pace_sec > 0 and processed < total:
                         time.sleep(pace_sec)
 
-                connection.commit()
-
-        summary = ""
-        if faces_changed:
-            stats = run_clustering(connection, source_id, eps=args.eps, min_samples=args.min_samples)
-            summary = f"; total-faces={stats['faces']}; clusters={stats['clusters']}"
+        results.close(publish=True)
         print(
-            f"Face scan complete: succeeded={succeeded}; failed={failed}; detected-faces={faces_found}{summary}",
+            f"Face scan complete: succeeded={succeeded}; failed={failed}; detected-faces={faces_found}",
             flush=True,
         )
         return 0 if failed == 0 else 2
     finally:
+        results.close(publish=False)
         connection.close()
 
 
 def build_parser() -> argparse.ArgumentParser:
     parser = argparse.ArgumentParser(description="InsightFace buffalo_l face detection & DBSCAN clustering")
-    parser.add_argument("--database", default=str(Path.home() / ".local/share/image-library/catalog.sqlite3"))
-    parser.add_argument("--model-dir", default=str(Path.home() / ".local/share/image-library/models/insightface"))
-    parser.add_argument("--crop-root", default=str(Path.home() / ".local/share/image-library/faces"))
+    parser.add_argument("--database", required=True)
+    parser.add_argument("--worker-run", type=Path)
+    parser.add_argument("--model-dir", default=str(worker_model_root() / "insightface"))
+    parser.add_argument("--crop-root", default=os.environ.get("IMAGE_LIBRARY_FACE_CROP_ROOT",
+                                                             str(default_data_root() / "faces")))
     sub = parser.add_subparsers(dest="command", required=True)
     analyze = sub.add_parser("analyze")
     analyze.add_argument("--source-identity", required=True)
@@ -554,6 +515,14 @@ def main() -> int:
     if args.command == "analyze":
         if args.limit < 0:
             parser.error("--limit must be nonnegative")
+        if args.cluster_only:
+            with closing(worker_connection(args.database)) as db:
+                source_id = catalog.get_source_id(db, args.source_identity)
+                stats = run_clustering(db, source_id, eps=args.eps, min_samples=args.min_samples)
+                print(f"Face clustering complete: faces={stats['faces']}; clusters={stats['clusters']}", flush=True)
+            return 0
+        if args.worker_run is None:
+            parser.error("analyze requires --worker-run")
         return run_analyze(args)
     return 1
 

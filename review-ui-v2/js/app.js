@@ -1,16 +1,17 @@
-import { initOverview } from './overview.js';
-import { initBackground } from './background.js';
-import { api, latest, url } from './api.js';
-import { initLobby, leaveLobby, loadLobby, syncLobbyPrivacy } from './albums.js';
-import { clearSelection, initCanvas, leaveCanvas, loadCanvas, locateItem, scheduleCanvasLayout, setCanvasNote, syncCanvasOverlays, syncCanvasPrivacy } from './canvas.js';
+import { restoreCard, syncCardPrivacy } from './photo-cards.js';
+import { initBackground, watchOrganizer } from './background.js';
+import { initPlugins } from './plugins.js';
+import { api, cancel, latest, url } from './api.js';
+import { initLobby, leaveLobby, loadLobby, prepareLobby, syncLobbyPrivacy } from './albums.js';
+import { changeGridLayout, clearSelection, initCanvas, leaveCanvas, loadCanvas, locateItem, openLinkedPhoto, refreshCanvasRatings, refreshScannedFiles, scheduleCanvasLayout, setCanvasNote, syncCanvasOverlays, syncCanvasPrivacy } from './canvas.js';
 import { $, button, run, toast, toggle } from './dom.js';
 import { closeDock, focusSearch, initDock, stopPendingSearch } from './dock.js';
 import { applyPreferences, closePanels, initPanels, loadHistory, openSettings, syncHistoryPrivacy, undoHistory } from './panels.js';
 import { initReview, leaveReview, loadReview, reviewShortcut, syncReviewPrivacy } from './review.js';
 import { canLoadTools, initTools, leaveTools, loadTools, loadToolsConfig, stageToolItems, syncToolsPrivacy } from './tools.js';
-import { initLibraries, refreshLibraries } from './libraries.js';
+import { initLibraries, refreshLibraries, watchFolderScan } from './libraries.js';
 import { assetChanges, maintainAssets } from './trash.js';
-import { initPatterns, leavePatterns, loadPatterns, syncPatternPrivacy } from './patterns.js';
+import { initPatterns, leavePatterns, loadPatterns } from './patterns.js';
 import { openTransfer, transferChanges } from './transfers.js';
 import { initSpectrum, syncSpectrumRoute } from './spectrum.js';
 import { changes, cycleOverlay, initState, navigate, prefs, ratings, route, setPreference } from './state.js';
@@ -31,11 +32,11 @@ async function renderRoute(position = {}) {
   $('review-workbench').hidden = route.view !== 'review';
   $('tools-workbench').hidden = !canLoadTools(route.view);
   $('patterns-workbench').hidden = route.view !== 'patterns';
-  if (['patterns', 'spectrum'].includes(route.view)) $('explore-nav').open = true;
+  if (prefs.sidebar >= 112 && ['patterns', 'spectrum'].includes(route.view)) $('explore-nav').open = true;
   if (route.view !== 'patterns') leavePatterns();
   if (route.view !== 'review') leaveReview();
-  if (canLoadTools(route.view)) $('maintenance-nav').open = true;
-  else leaveTools();
+  if (prefs.sidebar >= 112 && ((canLoadTools(route.view) && route.view !== 'tasks') || route.view === 'review')) $('maintenance-nav').open = true;
+  if (!canLoadTools(route.view)) leaveTools();
   $('float-dock').hidden = route.view !== 'gallery';
   if (route.view !== 'gallery') closeDock();
   $('lobby-view').hidden = route.view !== 'albums';
@@ -46,6 +47,7 @@ async function renderRoute(position = {}) {
   if (showing) {
     leaveLobby();
     await loadCanvas(position);
+    prepareLobby();
   } else {
     leaveCanvas();
     if (route.view === 'review') {
@@ -54,7 +56,7 @@ async function renderRoute(position = {}) {
       if (route.view === 'review') $('canvas-wrap').scrollTop = position.scroll || 0;
     } else if (route.view === 'patterns') {
       leaveLobby();
-      await loadPatterns();
+      await loadPatterns({ fromRoute: true });
     } else if (canLoadTools(route.view)) {
       leaveLobby();
       const view = route.view;
@@ -104,7 +106,7 @@ function privacy(ids, tag) {
 function chooseCategory(ids, side) {
   if (!ids.length || categoryDialog.open) return;
   if (!categories.length) return toast('分类还没加载好');
-  categoryDialog.querySelector('h3').textContent = side ? '\u6539' + side + '\u5206\u7c7b' : '\u6539\u5206\u7c7b';
+  categoryDialog.querySelector('h3').textContent = '改' + (side || '') + '分类 · ' + ids.length.toLocaleString() + ' 张';
   categoryTask = ids;
   categoryDialog.returnValue = '';
   categoryDialog.showModal();
@@ -118,10 +120,11 @@ categoryDialog.addEventListener('close', () => {
 });
 
 async function similar(item) {
+  const page = route;
   const data = await latest('similar', (signal) => api(url('/api/items/' + item.sha256 + '/visual-similar', {
     rating: route.rating, limit: 12
   }), { signal }));
-  if (!data) return;
+  if (!data || route !== page || document.querySelector("dialog[open]")) return;
   if (data.items?.length) compareViewer([item, ...data.items]);
   else toast(data.ready ? '没找到相似的图' : '找相似暂时用不了');
 }
@@ -153,17 +156,19 @@ initPanels({
     if (rating === route.rating) return;
     stopPendingSearch();
     setPreference('rating', rating);
-    navigate({ rating, page: 1, focus: '' }, { replace: true });
+    navigate({ rating, page: 1, focus: '' }, {
+      replace: true, outputKey: route.view === 'output' ? history.state?.outputKey : null,
+    });
   }
 });
 initDock();
 initSpectrum();
-initPatterns({ chooseCategory, openViewer, openTransfer });
+initPatterns({ stageToolItems, chooseCategory, openViewer, openTransfer });
 initLobby();
 initReview({ categories: () => categories, refreshHistory: () => run(loadHistory) });
 initTools({ categories: () => categories, compare, openViewer });
-initOverview({ openViewer });
 initBackground();
+initPlugins(refreshCurrent);
 initCanvas({ openViewer, privacy, chooseCategory, similar, compare, stageToolItems, cycleOverlay, refreshCurrent, openSettings, openTransfer });
 applyPreferences();
 
@@ -172,20 +177,38 @@ document.querySelectorAll('.nav-item[data-view]').forEach((control) => control.a
   navigate({ view: control.dataset.view }, { clean: true });
 }));
 
+function restorePhoto(sha) {
+  return canvasVisible() ? openLinkedPhoto(sha) : restoreCard(sha, openViewer);
+}
+
+changes.addEventListener('photo', ({ detail }) => {
+  if (detail) run(() => restorePhoto(detail));
+  else if (viewerOpen()) $('viewer').close();
+});
+
+async function loadPage(position) {
+  await renderRoute(position);
+  if (position?.photo && history.state?.photo === position.photo && !viewerOpen()) {
+    await restorePhoto(position.photo);
+  }
+}
+
 changes.addEventListener('route', (event) => {
+  cancel('similar');
   if (viewerOpen()) $('viewer').close();
   stopPendingSearch();
   closePanels();
-  run(() => renderRoute(event.detail));
+  run(() => loadPage(event.detail));
 });
 changes.addEventListener('preferences', (event) => {
   applyPreferences();
   if (event.detail === 'viewerDetails') syncViewerDetails();
   if (event.detail === 'overlay') syncCanvasOverlays();
-  if (['fit', 'thumb', 'gap', 'sidebar', 'justified'].includes(event.detail)) scheduleCanvasLayout();
+  if (['fit', 'justified'].includes(event.detail) && route.view === 'gallery' && route.browse === 'grid') run(changeGridLayout);
+  else if (['theme', 'thumb', 'gap', 'sidebar', 'radius'].includes(event.detail)) scheduleCanvasLayout();
   if (event.detail === 'shield') {
-    syncCanvasPrivacy();
-    syncPatternPrivacy();
+    if (canvasVisible()) syncCanvasPrivacy();
+    syncCardPrivacy();
     syncReviewPrivacy();
     syncToolsPrivacy();
     syncLobbyPrivacy();
@@ -195,8 +218,8 @@ changes.addEventListener('preferences', (event) => {
 });
 
 document.addEventListener('keydown', (event) => {
-  if (event.isComposing || event.keyCode === 229 || categoryDialog.open || $('smart-dialog').open ||
-      $('asset-maintenance-dialog').open || $('transfer-dialog').open) return;
+  if (event.defaultPrevented || event.isComposing || event.keyCode === 229 ||
+      document.querySelector('dialog[open]:not(#viewer)')) return;
   const editing = Boolean(event.target.closest('input, select, textarea, [contenteditable="true"]'));
   if (!editing && !event.shiftKey && (event.ctrlKey || event.metaKey) && event.key.toLowerCase() === 'z') {
     event.preventDefault();
@@ -218,8 +241,13 @@ document.addEventListener('keydown', (event) => {
     event.preventDefault();
     focusSearch();
   } else if (event.key === 'Escape') {
-    closePanels();
-    clearSelection();
+    if ($('bulk-more').open) {
+      $('bulk-more').open = false;
+      $('bulk-more').querySelector('summary').focus();
+      return;
+    }
+    if (!$('library-panel').hidden || closePanels()) return;
+    if ($('float-trigger').getAttribute('aria-expanded') !== 'true') clearSelection();
     closeDock();
     $('search-input').blur();
   }
@@ -234,6 +262,12 @@ assetChanges.addEventListener('changed', refreshAfterAssetChange);
 transferChanges.addEventListener('changed', refreshAfterAssetChange);
 
 run(async () => {
-  try { await initLibraries(); }
-  finally { await Promise.all([loadCategories(), loadHistory(), renderRoute(history.state)]); }
+  if (await initLibraries() === false) return;
+  await Promise.all([loadCategories(), loadHistory(), loadPage(history.state)]);
+  await watchFolderScan(refreshScannedFiles);
+  await watchOrganizer(async () => {
+    if (viewerOpen()) await refreshViewer();
+    if (canvasVisible()) await refreshCanvasRatings();
+    else if (!canLoadTools(route.view)) await renderRoute(history.state || {});
+  });
 });

@@ -82,7 +82,7 @@ def _tables(db):
 
 def _destination(root, path, sha, reserved):
     relative = path.as_posix()
-    key = relative.casefold() if re.match(r"^/mnt/[a-z]/", str(root)) else relative
+    key = relative.casefold() if os.name == "nt" or re.match(r"^/mnt/[a-z]/", str(root)) else relative
     if key in reserved:
         return "conflict", key
     full_path = checked_path(root, relative)
@@ -337,7 +337,8 @@ class LibraryTransfers:
         """, (from_id, sha)).fetchall():
             if db.execute("""
                 SELECT 1 FROM specialized_analysis
-                WHERE source_id=? AND sha256=? AND model_id=? AND model_revision=? AND preprocessing_version=?
+                WHERE source_id=? AND sha256=? AND analysis_kind='text_safety_ocr'
+                  AND model_id=? AND model_revision=? AND preprocessing_version=?
             """, (to_id, sha, *(row[key] for key in _ANALYSIS_KEY))).fetchone():
                 continue
             data = dict(row)
@@ -464,7 +465,7 @@ class LibraryTransfers:
         """, (from_id, item["trash_batch_id"])).fetchall()
         # Complete any journaled file operation before attempting to reverse it.
         if any(row["state"] in ("moving", "restoring", "emptying") for row in entries):
-            result = self.trash.recover(from_id)
+            result = self.trash.recover(from_id, batch=item["trash_batch_id"])
             if result["errors"]:
                 raise ValueError("回收站还有需要处理的文件，请先到回收站检查")
             entries = db.execute("""
@@ -502,6 +503,9 @@ class LibraryTransfers:
                     catalog.insert_asset(db, from_id, relative, sha, stat.st_size, stat.st_mtime_ns, now, run_id)
                 db.execute("UPDATE trash_items SET state='restored', updated_at=? WHERE id=?", (now, row["id"]))
 
+        # A restored journal entry does not guarantee the file is still there.
+        return {row["original_relative_path"] for row in entries} or {item["from_relative_path"]}
+
     def revert(self, transfer, source_id, item_id=None):
         with closing(self.store.connect()) as db:
             batch = self._batch(db, transfer, source_id)
@@ -520,12 +524,16 @@ class LibraryTransfers:
                     continue
                 sha = item["sha256"]
                 target = checked_path(to_root, item["to_relative_path"])
-                self._restore_source(db, batch, item, target, from_root)
+                originals = self._restore_source(db, batch, item, target, from_root)
                 with db:
                     stage = self._staging(target, item)
                     owned_copy = item["target_action"] == "copy" and item["publish_ready"] and (
                         not stage.exists() or (target.exists() and stage.samefile(target))
                     )
+                    if (owned_copy and target.exists()) or (item["target_action"] == "copy" and stage.exists()):
+                        for relative in originals:
+                            if not _matches(checked_path(from_root, relative), sha):
+                                raise ValueError("原位置的文件缺失或已变化，已保留目标副本，请检查后再撤回")
                     if owned_copy and target.exists():
                         if not _matches(target, sha):
                             raise ValueError("目标文件已被替换，请检查目标目录后再撤回")

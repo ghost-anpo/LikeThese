@@ -1,19 +1,15 @@
 #!/usr/bin/env python3
-"""Incremental SigLIP2 indexing and cosine search for the SQLite catalog."""
+"""Cosine search and zero-shot triage over stored CLIPstral vectors."""
 
 from __future__ import annotations
 
 import argparse
-import heapq
+import hashlib
 import json
 import math
-from concurrent.futures import ThreadPoolExecutor
 import sqlite3
 import struct
-import subprocess
-import sys
 import threading
-import time
 from collections import defaultdict
 from collections.abc import Iterable, Sequence, Set
 from contextlib import closing
@@ -24,11 +20,11 @@ if TYPE_CHECKING:
     import numpy as np
 
 import catalog
+import catalog_schema
 import timing_events
-from library_scope import worker_connection
 from multimodel_insights import space_filter_sql
 
-DEFAULT_MODEL_ID = "google/siglip2-so400m-patch14-384"
+CLIPSTRAL_MODEL_ID = "mistralai/Mistral-Multimodal-Embed-1B"
 _Row = TypeVar("_Row")
 _VECTOR_MATRIX_LOCK = threading.Lock()
 _VECTOR_MATRIX_CACHE: dict[
@@ -163,6 +159,35 @@ def _cached_embeddings(connection: sqlite3.Connection, source_id: int, model_id:
                 connection.execute("ROLLBACK")
 
 
+def cover_matches(connection, source_id, model_id, queries, allowed):
+    """Rank the visible images once for a batch of smart album covers."""
+    if not queries or not allowed:
+        return {}
+    import numpy as np
+
+    matrices = _cached_embeddings(connection, source_id, model_id)
+    best = {}
+    for dim, (matrix, shas, indices) in matrices.items():
+        group = [(cid, vector, floor, excluded) for cid, vector, floor, excluded in queries if len(vector) == dim]
+        if not group:
+            continue
+        visible = np.array([sha in allowed for sha in shas])
+        for start in range(0, len(group), 32):
+            batch = group[start:start + 32]
+            vectors = np.asarray([normalize_vector(v) for _, v, _, _ in batch], dtype=np.float32)
+            scores = matrix @ vectors.T
+            scores[~visible] = -np.inf
+            scores[~np.isfinite(scores)] = -np.inf
+            for col, (cid, _, floor, excluded) in enumerate(batch):
+                for sha in excluded:
+                    if sha in indices:
+                        scores[indices[sha], col] = -np.inf
+                index = int(scores[:, col].argmax())
+                if float(scores[index, col]) >= floor:
+                    best[cid] = shas[index]
+    return best
+
+
 def rank_cached_embeddings(
     connection: sqlite3.Connection, source_id: int, model_id: str,
     query_vector: Sequence[float], *, allowed_shas: Set[str] | None = None,
@@ -177,17 +202,25 @@ def rank_cached_embeddings(
         return []
     matrix, shas, sha_to_idx = cached
     scores = matrix @ np.asarray(normalize_vector(query_vector), dtype=np.float32)
-    indices = range(len(shas)) if allowed_shas is None else sorted(
-        sha_to_idx[sha] for sha in allowed_shas if sha in sha_to_idx
-    )
-    ranked = []
-    for i in indices:
-        sha, score = shas[i], float(scores[i])
-        if sha != exclude_sha and math.isfinite(score):
-            score = max(-1.0, min(1.0, score))
-            if score >= min_score:
-                ranked.append((sha, score))
-    return heapq.nlargest(limit, ranked, key=lambda item: item[1])
+    valid = np.isfinite(scores)
+    np.clip(scores, -1, 1, out=scores)
+    valid &= scores.astype(np.float64) >= min_score
+    if allowed_shas is not None:
+        visible = np.zeros(len(shas), dtype=bool)
+        visible[[sha_to_idx[sha] for sha in allowed_shas if sha in sha_to_idx]] = True
+        valid &= visible
+    if exclude_sha in sha_to_idx:
+        valid[sha_to_idx[exclude_sha]] = False
+    k = min(limit, int(valid.sum()))
+    if not k:
+        return []
+    # Mask before partitioning. Ties at the cutoff must retain catalog order.
+    scores[~valid] = -np.inf
+    cutoff = np.partition(scores, len(scores) - k)[-k]
+    best = np.flatnonzero(scores > cutoff)
+    ordered = best[np.argsort(-scores[best], kind="stable")]
+    ties = np.flatnonzero(scores == cutoff)[:k - len(best)]
+    return [(shas[i], float(scores[i])) for i in np.concatenate((ordered, ties))]
 
 
 def find_semantic_duplicate_groups(
@@ -258,33 +291,6 @@ def find_semantic_duplicate_groups(
     return sorted(groups, key=lambda group: (
         -group["maxSimilarity"], -len(group["shas"]), group["groupId"],
     ))[:max_groups]
-
-
-def select_unindexed_assets(
-    connection: sqlite3.Connection, source_id: int, model_id: str, limit: int = 500,
-    *, ingest_selected: bool = False,
-) -> list[dict]:
-    selection = "AND p.sha256 IN (SELECT sha256 FROM temp.ingest_selection)" if ingest_selected else ""
-    cursor = connection.execute(
-        _IMAGE_PATHS_CTE + f"""
-        , candidates AS (
-            SELECT *, ROW_NUMBER() OVER (
-                PARTITION BY sha256 ORDER BY {_PATH_ORDER}
-            ) AS path_rank
-            FROM image_paths p
-            WHERE NOT EXISTS (
-                SELECT 1 FROM asset_embeddings e
-                WHERE e.source_id = :source_id AND e.sha256 = p.sha256 AND e.model_id = :model_id
-            )
-            {selection}
-        )
-        SELECT sha256, relative_path, archive_root, archive_name FROM candidates
-        WHERE path_rank = 1 ORDER BY sha256 LIMIT :limit
-        """,
-        {"source_id": source_id, "model_id": model_id, "limit": catalog.sqlite_limit(limit)},
-    )
-    columns = [column[0] for column in cursor.description]
-    return [dict(zip(columns, row)) for row in cursor]
 
 
 def upsert_embeddings(
@@ -404,258 +410,6 @@ def searchable_image_shas(connection: sqlite3.Connection, source_id: int, **filt
     return searchable_asset_shas(connection, source_id, **filters)
 
 
-def search_entries(
-    connection: sqlite3.Connection, source_id: int, model_id: str,
-    *, category: str = "", year: str = "", has_note: bool = False, privacy: str = "",
-    space: str = "all",
-    exclude_sha: str = "",
-) -> list[tuple[str, bytes, int]]:
-    joins, conditions, parameters = _search_image_filters(
-        source_id, category=category, year=year, has_note=has_note, privacy=privacy, space=space,
-    )
-    conditions.extend(["e.source_id = :source_id", "e.model_id = :model_id"])
-    parameters["model_id"] = model_id
-    if exclude_sha:
-        conditions.append("e.sha256 <> :exclude_sha")
-        parameters["exclude_sha"] = exclude_sha
-    rows = connection.execute(
-        _IMAGE_PATHS_CTE + f"""
-        SELECT e.sha256, e.vector_f16, e.dim FROM asset_embeddings e
-        JOIN (SELECT DISTINCT source_id, sha256 FROM image_paths) p
-          ON p.source_id = e.source_id AND p.sha256 = e.sha256
-        {' '.join(joins)}
-        WHERE {' AND '.join(conditions)} ORDER BY e.sha256
-        """,
-        parameters,
-    )
-    return [(sha, blob, dim) for sha, blob, dim in rows]
-
-
-class Siglip2Encoder:
-    def __init__(self, model_id: str = DEFAULT_MODEL_ID, device: str | None = None) -> None:
-        import torch
-        from transformers import AutoModel, AutoProcessor
-
-        self.torch = torch
-        self.device = torch.device(device or ("cuda" if torch.cuda.is_available() else "cpu"))
-        self.dtype = torch.bfloat16 if self.device.type == "cuda" else torch.float32
-        self.processor = AutoProcessor.from_pretrained(model_id, use_fast=True)
-        self.model = AutoModel.from_pretrained(model_id, torch_dtype=self.dtype).to(self.device).eval()
-
-    def encode_images(self, paths: list[Path], batch_size: int = 32, workers: int = 4) -> dict[Path, list[float]]:
-        # The shared decoder lazily uses Pillow, EXIF orientation, and heif_decode.
-        from PIL import Image
-        from joycaption import open_image
-
-        if batch_size < 1:
-            raise ValueError("batch size must be positive")
-        def _load_one(path: Path):
-            try:
-                img = open_image(path)
-                img.thumbnail((512, 512))
-                return path, img
-            except (OSError, RuntimeError, Image.DecompressionBombError, subprocess.SubprocessError) as error:
-                print(f"Skipping {path}: {error}", file=sys.stderr)
-                return path, None
-
-        result = {}
-        with ThreadPoolExecutor(max_workers=max(1, int(workers))) as pool:
-            for start in range(0, len(paths), batch_size):
-                chunk = paths[start:start + batch_size]
-                loaded = [(p, img) for p, img in pool.map(_load_one, chunk) if img is not None]
-                if not loaded:
-                    continue
-                try:
-                    inputs = self.processor(images=[img for _, img in loaded], return_tensors="pt")
-                finally:
-                    for _, img in loaded:
-                        img.close()
-                inputs = {
-                    k: v.to(device=self.device, dtype=(self.dtype if v.is_floating_point() else v.dtype))
-                    for k, v in inputs.items()
-                }
-                with self.torch.inference_mode():
-                    vectors = self.model.get_image_features(**inputs).float().cpu().tolist()
-                result.update((path, normalize_vector(vector)) for (path, _), vector in zip(loaded, vectors))
-        return result
-
-    _CJK_VISUAL_ALIASES: dict[str, tuple[str, ...]] = {
-        "酒": ("liquor bottle, alcohol, wine, beer, cocktail",),
-        "白酒": ("chinese baijiu liquor glass bottle",),
-        "啤酒": ("beer glass or beer bottle",),
-        "猫": ("cat, kitten, pet cat",),
-        "狗": ("dog, puppy, pet dog",),
-        "花": ("flowers, blooming blossoms",),
-        "樱花": ("cherry blossoms, sakura",),
-        "海": ("ocean, sea, beach, coastline",),
-        "雪": ("snow, winter snow scene",),
-        "日落": ("sunset, evening golden hour sky",),
-        "夕阳": ("sunset, evening golden hour sky",),
-        "夜景": ("city night view, night lights",),
-        "美食": ("delicious food, meal on a table",),
-        "拉面": ("ramen noodle soup bowl",),
-        "咖啡": ("coffee cup, cafe drink",),
-        "奶茶": ("milk tea, boba drink",),
-        "蛋糕": ("cake, dessert pastry",),
-        "火锅": ("hotpot meal",),
-        "车": ("car, automobile, vehicle",),
-        "二次元": ("anime illustration, 2d artwork",),
-        "插画": ("digital illustration, anime artwork",),
-        "漫画": ("manga comic page, black and white comic",),
-        "手办": ("anime figurine, collectible figure",),
-        "截图": ("phone screenshot, app ui screen",),
-        "聊天": ("chat message screenshot, messaging app",),
-        "代码": ("source code on computer screen, programming ide",),
-        "文档": ("document page, paper, receipt, text",),
-        "发票": ("receipt, invoice, order bill",),
-        "银行卡": ("credit card, debit bank card",),
-        "自拍": ("selfie portrait photo of a person",),
-    }
-
-    def encode_text(self, text: str) -> list[float]:
-        raw = text.strip()
-        prompts = [
-            f"a photo of {raw}",
-            f"an image showing {raw}",
-            f"一张关于{raw}的照片或图片",
-            raw,
-        ]
-        for key, aliases in self._CJK_VISUAL_ALIASES.items():
-            if key == raw or (len(key) >= 2 and key in raw):
-                for alias in aliases:
-                    prompts.append(f"a photo of {alias}")
-                    prompts.append(f"an image of {alias}")
-        inputs = self.processor(
-            text=prompts, padding="max_length", truncation=True,
-            max_length=self.model.config.text_config.max_position_embeddings, return_tensors="pt",
-        ).to(self.device)
-        with self.torch.inference_mode():
-            feats = self.model.get_text_features(**inputs).float()
-            feats = feats / feats.norm(dim=-1, keepdim=True).clamp(min=1e-6)
-            mean_vec = feats.mean(dim=0).cpu().tolist()
-        return normalize_vector(mean_vec)
-
-
-def _resolve_index_path(
-    connection: sqlite3.Connection, source_id: int, root: Path, asset: dict,
-    preview_root: Path | None = None,
-) -> Path | None:
-    sha = asset["sha256"]
-    if preview_root is not None:
-        for thumb in (
-            preview_root / sha[:2] / f"{sha}.jpg",
-            preview_root / "thumbs" / f"{sha}.jpg",
-            preview_root / f"{sha}.jpg",
-        ):
-            if thumb.is_file():
-                return thumb
-    primary = (asset["relative_path"], asset["archive_root"], asset["archive_name"])
-
-    from joycaption import resolve_source_file
-
-    def verify(relative_path: str, archive_root: str | None, archive_name: str | None) -> Path:
-        base = root if archive_root is None else (Path(archive_root) / archive_name).resolve()
-        return resolve_source_file(base, relative_path, sha)
-
-    try:
-        return verify(*primary)
-    except (OSError, ValueError, RuntimeError) as error:
-        detail = str(error)
-    copies = connection.execute(
-        _IMAGE_PATHS_CTE + f"""
-        SELECT relative_path, archive_root, archive_name FROM image_paths
-        WHERE sha256 = :sha256 ORDER BY {_PATH_ORDER}
-        """,
-        {"source_id": source_id, "sha256": sha},
-    )
-    for copy in copies:
-        if tuple(copy) != primary:
-            try:
-                return verify(*copy)
-            except (OSError, ValueError, RuntimeError):
-                continue
-    print(f"Skipping {asset['relative_path']}: {detail}", file=sys.stderr)
-    return None
-
-
-def _index(arguments: argparse.Namespace) -> None:
-    root = Path(arguments.source_root).expanduser().resolve(strict=True)
-    preview_root = Path(arguments.preview_root).expanduser().resolve() if getattr(arguments, "preview_root", None) else None
-    if not root.is_dir():
-        raise ValueError("source root must be a directory")
-    connection, _ = catalog.connect_database(arguments.database)
-    with closing(connection):
-        source_id = catalog.get_source_id(connection, arguments.source_identity)
-        selection = getattr(arguments, "ingest_selection", None)
-        if selection is not None:
-            catalog.load_ingest_selection(connection, selection)
-        assets = select_unindexed_assets(
-            connection, source_id, arguments.model_id, arguments.limit, ingest_selected=selection is not None,
-        )
-        if not assets:
-            timing_events.progress(0, total=0, written=0, skipped=0, failed=0)
-            _emit({"status": "complete", "indexed": 0, "skipped": 0, "total": 0})
-            return
-        with timing_events.StageTimer(analysis_kind="semantic-index", task="semantic-index", stage="load"):
-            encoder = Siglip2Encoder(arguments.model_id)
-        workers = max(1, int(getattr(arguments, "workers", 4)))
-        pace_sec = max(0.0, float(getattr(arguments, "pace_ms", 0)) / 1000.0)
-        pending = []
-        indexed = skipped = 0
-        for start in range(0, len(assets), arguments.batch_size):
-            batch = assets[start:start + arguments.batch_size]
-            paths = {}
-            for asset in batch:
-                path = _resolve_index_path(connection, source_id, root, asset, preview_root)
-                if path is not None:
-                    paths[path] = asset["sha256"]
-            vectors = encoder.encode_images(list(paths), arguments.batch_size, workers=workers)
-            pending.extend((paths[path], vector) for path, vector in vectors.items())
-            completed = {paths[path] for path in vectors}
-            for asset in batch:
-                if asset["sha256"] not in completed:
-                    timing_events.emit(type="sample", sha256=asset["sha256"], status="failed",
-                                       errorCode="embedding_input_failed")
-            skipped += len(batch) - len(vectors)
-            while len(pending) >= 100:
-                with connection:
-                    indexed += upsert_embeddings(
-                        connection, source_id, arguments.model_id, pending[:100], catalog.utc_now(),
-                    )
-                del pending[:100]
-                _emit({"status": "progress", "indexed": indexed, "skipped": skipped, "total": len(assets)})
-            timing_events.progress(start + len(batch), total=len(assets), written=indexed, skipped=0, failed=skipped)
-            if pace_sec > 0 and start + arguments.batch_size < len(assets):
-                time.sleep(pace_sec)
-        if pending:
-            with connection:
-                indexed += upsert_embeddings(
-                    connection, source_id, arguments.model_id, pending, catalog.utc_now(),
-                )
-        timing_events.progress(len(assets), total=len(assets), written=indexed, skipped=0, failed=skipped)
-        _emit({"status": "complete", "indexed": indexed, "skipped": skipped, "total": len(assets)})
-
-
-def _query(arguments: argparse.Namespace) -> None:
-    database = Path(arguments.database).expanduser().resolve()
-    with closing(worker_connection(database, readonly=True)) as connection:
-        source_id = catalog.get_source_id(connection, arguments.source_identity)
-        model_id = arguments.model_id
-        # An older catalog can be queried before either index or review initialization.
-        exists = connection.execute(
-            "SELECT 1 FROM sqlite_master WHERE type = 'table' AND name = 'asset_embeddings'"
-        ).fetchone()
-        entries = search_entries(connection, source_id, model_id) if exists else []
-    matches = []
-    if entries:
-        vector = Siglip2Encoder(model_id).encode_text(arguments.text)
-        matches = cosine_top_k(vector, entries, limit=arguments.limit)
-    _emit({
-        "query": arguments.text, "modelId": model_id,
-        "items": [{"sha256": sha, "semanticScore": round(score, 4)} for sha, score in matches],
-    })
-
-
 
 ZERO_SHOT_CATEGORY_PROMPTS: dict[str, tuple[str, ...]] = {
     "photo": (
@@ -669,10 +423,14 @@ ZERO_SHOT_CATEGORY_PROMPTS: dict[str, tuple[str, ...]] = {
     "screenshot": (
         "a phone or computer screen capture showing an app interface, chat messages, webpage, or settings",
         "一张手机或电脑屏幕截图，包含软件界面、聊天记录、网页或订单页面",
+        "a screenshot of a phone screen with status bar, app UI, text and buttons",
+        "手机截屏，顶部有状态栏，画面是应用界面、文字和按钮",
     ),
     "game": (
         "a video game screenshot with 3D RPG gameplay, an Elden Ring scene, or a game HUD",
         "一张电子游戏实机画面、游戏角色界面、主机或电脑游戏截图",
+        "a screenshot of a mobile game or anime-style game with UI buttons and menus",
+        "手机游戏或二次元游戏的截图，画面上有游戏按钮和菜单",
     ),
     "meme": (
         "an internet meme, reaction image, or funny caption over a picture",
@@ -716,22 +474,47 @@ def _classify_prompt_scores(scores, priors, min_score=0.02, min_margin=0.003):
     return best_cat, max(0.0, best_score)
 
 
-def _zero_shot_triage(arguments: argparse.Namespace) -> None:
-    """Fast zero-shot major-category pre-triage using stored SigLIP 2 vectors + metadata priors."""
-    database = Path(arguments.database).expanduser().resolve()
-    connection, _ = catalog.connect_database(database)
-    force_retriage = bool(getattr(arguments, "force", False))
+def prompt_key() -> str:
+    return hashlib.sha256(json.dumps(ZERO_SHOT_CATEGORY_PROMPTS, sort_keys=True).encode()).hexdigest()
+
+
+def ensure_prompt_cache(connection: sqlite3.Connection) -> None:
+    connection.execute(catalog_schema.PROMPTS)
+
+
+def cached_prompt_vectors(connection: sqlite3.Connection) -> str | None:
+    cached = connection.execute(
+        "SELECT vectors_json FROM zero_shot_prompt_cache WHERE model_id=? AND prompt_key=?",
+        (CLIPSTRAL_MODEL_ID, prompt_key()),
+    ).fetchone()
+    return cached[0] if cached else None
+
+
+def encode_prompts(encoder) -> dict[str, list[float]]:
+    prompt_vectors = {}
+    for category, prompts in ZERO_SHOT_CATEGORY_PROMPTS.items():
+        vectors = [encoder.encode_text(text) for text in prompts]
+        prompt_vectors[category] = normalize_vector([sum(column) / len(vectors) for column in zip(*vectors)])
+    return prompt_vectors
+
+
+def zero_shot_triage(
+    database: str | Path, source_identity: str, *, limit: int = 0, force: bool = False, indexed_since: str = "",
+) -> dict | None:
+    """Major-category pre-triage from stored CLIPstral vectors + metadata priors; None without prompt vectors."""
+    connection, _ = catalog.connect_database(Path(database).expanduser().resolve())
     with closing(connection):
-        source_id = catalog.get_source_id(connection, arguments.source_identity)
+        source_id = catalog.get_source_id(connection, source_identity)
+        ensure_prompt_cache(connection)
+        cached = cached_prompt_vectors(connection)
+        if cached is None:
+            return None
+        prompt_vectors = json.loads(cached)
         where_status = (
-            "(a.classification_status = 'pending' OR a.model = 'siglip2-zero-shot')"
-            if force_retriage
+            "(a.classification_status = 'pending' OR a.model IN ('siglip2-zero-shot', 'clipstral-zero-shot'))"
+            if force
             else "a.classification_status = 'pending'"
         )
-        selection = getattr(arguments, "ingest_selection", None)
-        if selection is not None:
-            catalog.load_ingest_selection(connection, selection)
-            where_status += " AND a.sha256 IN (SELECT sha256 FROM temp.ingest_selection)"
         rows = connection.execute(
             f"""
             SELECT a.sha256, e.vector_f16, e.dim,
@@ -742,42 +525,19 @@ def _zero_shot_triage(arguments: argparse.Namespace) -> None:
               ON e.source_id = a.source_id AND e.sha256 = a.sha256 AND e.model_id = ?
             LEFT JOIN asset_metadata m
               ON m.source_id = a.source_id AND m.sha256 = a.sha256
-            WHERE a.source_id = ? AND a.state = 'active'
+            WHERE a.source_id = ? AND a.state = 'active' AND a.media_kind = 'image'
+              AND e.indexed_at >= ?
               AND {where_status}
             GROUP BY a.sha256
             ORDER BY a.sha256
             LIMIT ?
             """,
-            (arguments.model_id, source_id, catalog.sqlite_limit(getattr(arguments, "limit", 0))),
+            (CLIPSTRAL_MODEL_ID, source_id, indexed_since, catalog.sqlite_limit(limit)),
         ).fetchall()
         if not rows:
-            timing_events.progress(0, total=0, written=0, skipped=0, failed=0)
-            _emit({"status": "complete", "triaged": 0, "counts": {}})
-            return
-        import hashlib
+            return {"triaged": 0, "written": 0, "counts": {}}
         import numpy as np
 
-        prompt_key = hashlib.sha256(json.dumps(ZERO_SHOT_CATEGORY_PROMPTS, sort_keys=True).encode()).hexdigest()
-        connection.execute("""CREATE TABLE IF NOT EXISTS zero_shot_prompt_cache (
-            model_id TEXT, prompt_key TEXT, vectors_json TEXT NOT NULL,
-            PRIMARY KEY (model_id, prompt_key)
-        )""")
-        cached = connection.execute(
-            "SELECT vectors_json FROM zero_shot_prompt_cache WHERE model_id=? AND prompt_key=?",
-            (arguments.model_id, prompt_key),
-        ).fetchone()
-        if cached:
-            prompt_vectors = json.loads(cached[0])
-        else:
-            with timing_events.StageTimer(analysis_kind="zero-shot-triage", task="zero-shot-triage", stage="load"):
-                encoder = Siglip2Encoder(arguments.model_id)
-            prompt_vectors = {}
-            for category, prompts in ZERO_SHOT_CATEGORY_PROMPTS.items():
-                vectors = [encoder.encode_text(text) for text in prompts]
-                prompt_vectors[category] = normalize_vector(np.asarray(vectors).mean(axis=0).tolist())
-            with connection:
-                connection.execute("INSERT OR REPLACE INTO zero_shot_prompt_cache VALUES (?, ?, ?)",
-                                   (arguments.model_id, prompt_key, json.dumps(prompt_vectors)))
         categories = list(prompt_vectors)
         matrix = np.asarray(list(prompt_vectors.values()), dtype=np.float64)
 
@@ -809,7 +569,7 @@ def _zero_shot_triage(arguments: argparse.Namespace) -> None:
                 ))
 
         with connection:
-            written = connection.executemany(
+            connection.executemany(
                 f"""
                 UPDATE assets
                 SET classification_status = 'classified',
@@ -817,8 +577,8 @@ def _zero_shot_triage(arguments: argparse.Namespace) -> None:
                     classification_schema_version = ?,
                     preprocessing_version = ?,
                     sensitivity = COALESCE(NULLIF(sensitivity, ''), 'normal'),
-                    summary = COALESCE(NULLIF(summary, ''), 'SigLIP 2 零样本预分类'),
-                    model = 'siglip2-zero-shot',
+                    summary = COALESCE(NULLIF(summary, ''), '零样本预分类'),
+                    model = 'clipstral-zero-shot',
                     content_confidence = ?,
                     review_required = 1,
                     classified_at = ?
@@ -826,65 +586,39 @@ def _zero_shot_triage(arguments: argparse.Namespace) -> None:
                              AND {where_status.replace('a.', '')})
                 """,
                 updates,
-            ).rowcount
-        timing_events.progress(len(updates), total=len(updates), written=written, skipped=0, failed=0)
-        _emit({"status": "complete", "triaged": len(updates), "counts": counts})
+            )
+        return {"triaged": len(updates), "written": len(updates), "counts": counts}
+
+
+def _zero_shot_triage(arguments: argparse.Namespace) -> None:
+    result = zero_shot_triage(
+        arguments.database, arguments.source_identity, limit=arguments.limit, force=arguments.force,
+    )
+    if result is None:
+        print("先运行「让图片和视频可以按内容搜索 · CLIPstral」", flush=True)
+        return
+    written = result.pop("written")
+    triaged = result["triaged"]
+    timing_events.progress(triaged, total=triaged, written=written, skipped=0, failed=0)
+    _emit({"status": "complete", **result})
+
 
 def _emit(payload: dict) -> None:
     print(json.dumps(payload, ensure_ascii=False), flush=True)
 
 
-def _text_worker(model_id: str) -> None:
-    """Keep one model loaded for the review server's line-delimited JSON requests."""
-    encoder = None
-    for line in sys.stdin:
-        try:
-            if encoder is None:
-                encoder = Siglip2Encoder(model_id)
-            query = json.loads(line)
-            _emit({"ready": True} if query is None else {"vector": encoder.encode_text(query)})
-        except Exception as error:
-            _emit({"error": str(error) or type(error).__name__})
-
-
 def main() -> int:
-    if len(sys.argv) == 3 and sys.argv[1] == "_text-worker":
-        _text_worker(sys.argv[2])
-        return 0
     parser = argparse.ArgumentParser(description=__doc__)
     subcommands = parser.add_subparsers(dest="command", required=True)
-    index = subcommands.add_parser("index")
-    query = subcommands.add_parser("query")
     triage = subcommands.add_parser("zero-shot-triage")
-    for command in (index, query, triage):
-        command.add_argument("--database", required=True)
-        command.add_argument("--source-identity", required=True)
-        command.add_argument("--model-id", default=DEFAULT_MODEL_ID)
+    triage.add_argument("--database", required=True)
+    triage.add_argument("--source-identity", required=True)
     triage.add_argument("--force", action="store_true")
     triage.add_argument("--limit", type=int, default=0)
-    triage.add_argument("--ingest-selection", type=Path, help=argparse.SUPPRESS)
-    index.add_argument("--source-root", required=True)
-    index.add_argument("--limit", type=int, default=0)
-    index.add_argument("--batch-size", type=int, default=32)
-    index.add_argument("--workers", type=int, default=4)
-    index.add_argument("--pace-ms", type=int, default=0)
-    index.add_argument("--preview-root", default="")
-    index.add_argument("--ingest-selection", type=Path, help=argparse.SUPPRESS)
-    query.add_argument("--text", required=True)
-    query.add_argument("--limit", type=int, default=60)
     arguments = parser.parse_args()
-    if arguments.command == "index":
-        if arguments.limit < 0 or arguments.batch_size < 1:
-            index.error("limit must be nonnegative and batch size must be positive")
-        _index(arguments)
-    elif arguments.command == "zero-shot-triage":
-        if arguments.limit < 0:
-            triage.error("limit must be nonnegative")
-        _zero_shot_triage(arguments)
-    else:
-        if arguments.limit < 1 or not arguments.text.strip():
-            query.error("limit must be positive and text must be non-empty")
-        _query(arguments)
+    if arguments.limit < 0:
+        triage.error("limit must be nonnegative")
+    _zero_shot_triage(arguments)
     return 0
 
 

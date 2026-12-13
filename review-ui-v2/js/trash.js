@@ -5,7 +5,7 @@ const dialog = $('asset-maintenance-dialog');
 const form = dialog.querySelector('form');
 const post = (url, body) => api(url, { method: 'POST', body });
 
-export const maintenanceLabels = { move: '移到回收站', purge: '清除分析记录' };
+export const maintenanceLabels = { move: '移到回收站', purge: '清除识别结果' };
 export const assetChanges = new EventTarget();
 
 function confirmAction(title, description, purge = false) {
@@ -29,7 +29,7 @@ export async function maintainAssets(action, shas, side) {
   const purge = action === 'purge';
   const options = await confirmAction(side ? side + ' \u00b7 ' + maintenanceLabels[action] : maintenanceLabels[action],
     purge
-      ? '会删掉这 ' + shas.length + ' 张的分析结果和手动标记，撤回不了。原文件不动，下次扫描会重新收进来。'
+      ? '会删掉这 ' + shas.length + ' 张的识别结果和手动标记，撤回不了。原文件不动，下次扫描会重新收进来。'
       : '会把这 ' + shas.length + ' 张移进回收站，图库里相同的副本也一起移走，之后可以原样还原。',
     purge);
   if (!options) return;

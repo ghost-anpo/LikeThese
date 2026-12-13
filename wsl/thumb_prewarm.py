@@ -15,8 +15,9 @@ from contextlib import closing
 from itertools import groupby
 from operator import itemgetter
 from pathlib import Path
+from rendered_pixels import visible_pixels
 
-from PIL import Image, ImageOps
+from PIL import Image
 
 import catalog
 import timing_events
@@ -24,7 +25,7 @@ from library_scope import worker_connection
 import heif_decode
 
 
-def _render_thumbnail(source: Path, target: Path, max_side: int, quality: int) -> bool:
+def render_thumbnail(source: Path, target: Path, max_side: int, quality: int) -> bool:
     with tempfile.NamedTemporaryFile(prefix=".thumb-", suffix=".jpg", dir=target.parent, delete=False) as stream:
         temporary = Path(stream.name)
     try:
@@ -35,10 +36,9 @@ def _render_thumbnail(source: Path, target: Path, max_side: int, quality: int) -
             image_path = temporary
         with Image.open(image_path) as image:
             image.draft("RGB", (max_side, max_side))
-            thumbnail = ImageOps.exif_transpose(image)
+            thumbnail = visible_pixels(image)
             thumbnail.thumbnail((max_side, max_side), Image.Resampling.LANCZOS)
-            thumbnail = thumbnail.convert("RGB")
-        thumbnail.save(temporary, format="JPEG", quality=quality)
+        thumbnail.save(temporary, format="JPEG", quality=quality, optimize=max_side <= 480)
         if target.exists():
             return False
         os.replace(temporary, target)
@@ -69,8 +69,11 @@ def prewarm(
             try:
                 if catalog.hash_file(source) != target.stem:
                     continue
-                return "generated" if _render_thumbnail(source, target, max_side, quality) else "skipped"
-            except (OSError, ValueError, Image.DecompressionBombError, subprocess.SubprocessError):
+                return "generated" if render_thumbnail(source, target, max_side, quality) else "skipped"
+            except Image.DecompressionBombError:
+                timing_events.skip_large_image(target.stem, counted_by_progress=True)
+                return "skipped"
+            except (OSError, ValueError, subprocess.SubprocessError):
                 continue
         return "failed"
 

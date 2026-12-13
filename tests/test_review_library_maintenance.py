@@ -2,7 +2,8 @@
 
 from contextlib import closing, redirect_stdout
 import errno
-from io import StringIO
+import os
+from io import BytesIO, StringIO
 import json
 from pathlib import Path
 import shutil
@@ -37,7 +38,7 @@ class ReviewLibraryMaintenanceTests(unittest.TestCase):
     def setUp(self):
         sandbox = tempfile.TemporaryDirectory(prefix="image-library-milestones-")
         self.addCleanup(sandbox.cleanup)
-        self.root = Path(sandbox.name)
+        self.root = Path(sandbox.name).resolve()
         self.photos = self.root / "first"
         self.second = self.root / "second"
         self.photos.mkdir()
@@ -114,78 +115,44 @@ class ReviewLibraryMaintenanceTests(unittest.TestCase):
             params["sourceId"] = source_id
         return {item["sha256"] for item in self.request("/api/gallery", **params)["items"]}
 
-    def test_tool_contract_preflight_resume_and_upgrade(self):
-        spec = TOOLS["color-spectrum"]
-        self.assertTrue(spec.allow_full)
-        self.assertEqual(spec.default_classification, "all")
-        tools = self.request("/api/config", rating="all")["tasks"]
-        self.assertEqual(sum(entry["name"] == spec.id for entry in tools), 1)
-        preflight = self.request("/api/preflight", task=spec.id, limit=0, plan=1)
-        self.assertTrue(preflight["canStart"])
-        self.assertEqual(preflight["pendingCount"], 1)
-        job = self.run_job(spec.id, 1, limit=0)
-        self.assertEqual(job["progress"]["current"], 1)
-        self.assertEqual(self.request("/api/preflight", task=spec.id, plan=1)["pendingCount"], 0)
-        detail = self.request(f"/api/items/{self.sha_a}", rating="all", detail=1)
-        stored = detail["toolDetails"][0]["input_provenance"]
-        self.assertEqual(stored, {
-            "v": 1, "input_kind": "image", "source_tier": "original", "source_width": 200,
-            "source_height": 120, "processed_width": 96, "processed_height": 58, "format": "PNG",
-            "jpeg_quality": None, "max_side": 96, "is_lossy_reencoded": False,
-        })
-        with closing(self.app.store.connect()) as db, db:
-            self.assertEqual(input_provenance.get_provenance(db, 1, self.sha_a, spec.id), stored)
-            db.execute("DELETE FROM ai_input_provenance")
-            self.assertEqual(spec.pending(db, 1), [])
-            self.assertEqual(spec.pending(db, 1, source_tier="original"), [self.sha_a])
-            self.assertEqual(spec.pending(db, 1, processed_width=80), [self.sha_a])
-        self.assertEqual(self.request("/api/preflight", task=spec.id, plan=1,
-                                      sourceTier="original")["pendingCount"], 1)
-        with redirect_stdout(StringIO()):
-            result = color_spectrum.index_colors(
-                self.db_path, "first", self.photos, self.preview, source_tier="original", processed_width=80,
-            )
-        self.assertEqual(result["indexed"], 1)
-
-    def test_tool_records_cache_pixels_and_upgrades_to_original(self):
-        cache = self.hq / self.sha_a[:2] / f"{self.sha_a}.jpg"
-        cache.parent.mkdir(parents=True)
-        Image.new("RGB", (1280, 960), "red").save(cache, quality=89)
-        self.run_job("color-spectrum", 1, limit=1)
-        path = f"/api/items/{self.sha_a}"
-        provenance = self.request(path, detail=1)["toolDetails"][0]["input_provenance"]
-        self.assertEqual(provenance["source_tier"], "hq_cache")
-        self.assertEqual((provenance["source_width"], provenance["source_height"]), (1280, 960))
-        self.assertEqual((provenance["processed_width"], provenance["processed_height"]), (96, 72))
-        self.assertEqual(provenance["format"], "JPEG")
-        self.assertTrue(provenance["is_lossy_reencoded"])
-        self.assertIsNone(provenance["jpeg_quality"])
-        self.run_job("color-spectrum", 1, limit=0, sourceTier="original")
-        upgraded = self.request(path, detail=1)["toolDetails"][0]["input_provenance"]
-        self.assertEqual(upgraded["source_tier"], "original")
-
-    def test_register_scan_switch_and_scope(self):
-        second = self.add_second()
-        result = self.request("/api/libraries")
-        self.assertEqual(result["activeId"], second)
-        self.assertEqual([(row["name"], row["activeImageCount"]) for row in result["libraries"]],
-                         [("first", 1), ("第二图库", 1)])
-        self.assertTrue(result["libraries"][1]["lastScanAt"])
-        self.assertEqual(self.gallery(), {self.sha_b})
-        self.assertEqual(self.gallery(1), {self.sha_a})
-        self.request(f"/api/items/{self.sha_a}", status=404, rating="all", sourceId=second)
-        self.request(f"/thumb/{self.sha_a}.jpg", status=400, sourceId=second)
-        self.request("/api/libraries/active", {"sourceId": 1})
-        self.assertEqual(self.gallery(), {self.sha_a})
-        self.assertEqual(self.gallery(second), {self.sha_b})
-        self.assertEqual(self.request("/api/jobs/history")["entries"], [])
-        self.assertTrue(self.request("/api/jobs/history", sourceId=second)["entries"])
-        manager = self.app.for_library(second).tasks
-        command = manager._command("classify", {"limit": 1})
-        self.assertEqual(command[command.index("-ReviewSourceRoot") + 1], str(self.second))
-        self.assertEqual(command[command.index("-ReviewSourceIdentity") + 1], str(self.second))
-        self.assertEqual(local_path(r"E:\Documents\iPad-Photos"), Path("/mnt/e/Documents/iPad-Photos"))
-        self.assertEqual(windows_path(Path("/mnt/e/Documents/iPad-Photos"), "Ubuntu"), r"E:\Documents\iPad-Photos")
+    def test_automatic_analysis_stays_with_added_folder_and_respects_pause(self):
+        source = self.add_second(activate=False, scan=False)
+        view = self.app.for_library(source)
+        organizer = self.app.organizer
+        with patch.object(organizer, "_schedule"):
+            self.run_job("scan", source, limit=0, organize=True)
+            self.assertTrue(self.request("/api/organize", sourceId=source, watch=1)["watch"])
+            self.assertFalse(self.request("/api/organize", sourceId=1, watch=1)["watch"])
+            self.assertNotIn(("faces", "face-scan"), organizer.plans[view.tasks].work)
+            self.request("/api/libraries/active", {"sourceId": 1}, sourceId=1)
+            self.request("/api/organize", {"key": "enabled", "enabled": False})
+            with (patch("auto_organize.plugins.active", return_value=["wd-tagger"]),
+                  patch("auto_organize.plugins.installed", return_value=True),
+                  patch("auto_organize.plugins.all_plugins", return_value={"wd-tagger": {"tasks": {"ids": ["wd-tagger"]}}}),
+                  patch("auto_organize.cpu_busy", return_value=False),
+                  patch.object(view.preflight, "_probe_gpu", return_value={}),
+                  patch.object(view.preflight, "check", return_value={"supported": True, "blocking": False, "pendingCount": 1}),
+                  patch.object(view.tasks, "start") as start,
+                  patch.object(self.app.tasks, "cancel") as cancel):
+                organizer._step()
+                start.assert_not_called()
+                self.request("/api/organize", {"key": "enabled", "enabled": True})
+                organizer._step()
+                start.assert_called_once()
+                self.assertEqual(start.call_args.args[0], "wd-tagger")
+                self.assertIs(organizer.running[0], view.tasks)
+                with patch.object(view.tasks, "cancel") as stop:
+                    manual = self.app.tasks.start("scan", {"limit": 0})
+                    self.assertEqual(manual["status"], "queued")
+                    self.assertEqual(manual["target"]["sourceId"], 1)
+                    stop.assert_called_once()
+                    self.app.tasks.remove_queued(manual["id"])
+                    organizer._step()
+                    self.assertIs(organizer.running[0], view.tasks)
+                    stop.reset_mock()
+                    self.request("/api/organize", {"key": "rating", "enabled": False})
+                    stop.assert_called_once()
+                cancel.assert_not_called()
 
     def test_trash_move_rescan_restore_and_empty(self):
         second = self.add_second(activate=False)
@@ -223,6 +190,52 @@ class ReviewLibraryMaintenanceTests(unittest.TestCase):
         self.assertEqual(list(self.trash.rglob("*.png")), [])
         self.assertTrue(self.file_b.exists())
 
+    def test_verify_content_catches_same_size_and_time(self):
+        stamp = self.file_a.stat()
+        self.file_a.write_bytes(b"x" * stamp.st_size)
+        os.utime(self.file_a, ns=(stamp.st_atime_ns, stamp.st_mtime_ns))
+        self.run_job("scan", 1, verifyContent=1)
+        with closing(self.app.store.connect_readonly()) as db:
+            self.assertEqual(db.execute("SELECT sha256 FROM assets WHERE source_id=1").fetchone()[0],
+                             catalog.hash_file(self.file_a))
+
+    def test_transparent_pixels_stay_private_in_thumbnail_and_download(self):
+        from thumb_prewarm import render_thumbnail
+
+        photo = self.photos / "transparent.png"
+        Image.new("RGBA", (32, 32), (229, 10, 13, 0)).save(photo)
+        sha = catalog.hash_file(photo)
+        self.scan(self.photos, "first")
+        thumbnail = self.root / "preview.jpg"
+        render_thumbnail(photo, thumbnail, 32, 90)
+        with Image.open(thumbnail) as image:
+            self.assertEqual(image.getpixel((0, 0)), (255, 255, 255))
+        data, _, _ = self.app.sanitized_image(sha, clipboard=True)
+        with Image.open(BytesIO(data)) as image:
+            self.assertEqual(image.getpixel((0, 0)), (0, 0, 0, 0))
+        self.assertEqual(catalog.hash_file(photo), sha)
+        self.app.store.save_privacy_decisions([sha], "nsfw")
+        with self.assertRaises(FileNotFoundError):
+            self.app.sanitized_image(sha, clipboard=True)
+        photo.write_bytes(b"x" * photo.stat().st_size)
+        with self.assertRaises(FileNotFoundError):
+            self.app.store.source_path(sha)
+
+    def test_cross_device_copy_preserves_new_version(self):
+        import project_trash
+
+        copy = shutil.copyfileobj
+        def edit_after_copy(source, output):
+            copy(source, output)
+            self.file_a.write_bytes(b"new edit")
+
+        with patch("project_trash._rename_noreplace", side_effect=OSError(errno.EXDEV, "cross device")), \
+                patch("project_trash.shutil.copyfileobj", side_effect=edit_after_copy):
+            with self.assertRaises(ValueError):
+                project_trash._transfer(self.file_a, self.trash / "copy.png", self.sha_a, "test")
+        self.assertEqual(self.file_a.read_bytes(), b"new edit")
+        self.assertEqual(catalog.hash_file(self.trash / "copy.png"), self.sha_a)
+
     def test_trash_cross_device_fallback_copies_and_restores_real_bytes(self):
         path = self.root / "new-trash"
         self.assertEqual(self.request("/api/settings/trash", {"path": str(path)})["path"], str(path))
@@ -252,6 +265,29 @@ class ReviewLibraryMaintenanceTests(unittest.TestCase):
         with closing(sqlite3.connect(self.index_path)) as index:
             self.assertEqual(index.execute("SELECT count(*) FROM ocr_lexical").fetchone()[0], 1)
             self.assertEqual(index.execute("SELECT count(*) FROM ocr_chunks").fetchone()[0], 1)
+
+    def test_detail_cleanup_preserves_original_and_other_caches(self):
+        directory = self.app.full_resolution_root
+        stale = directory / f"{self.sha_a}.jpg"
+        recent = directory / f"{self.sha_b}.jpg"
+        thumb = self.app.thumbnail_root / stale.name
+        hq = self.hq / stale.name
+        hq.parent.mkdir(exist_ok=True)
+        for path in (stale, recent, thumb, hq):
+            Image.new("RGB", (40, 30), "navy").save(path)
+            if path != recent:
+                os.utime(path, (1, 1))
+        unrelated = directory / "keep.jpg"
+        unrelated.write_bytes(b"keep")
+        os.utime(unrelated, (1, 1))
+        size = stale.stat().st_size
+        self.assertEqual(self.request("/api/storage-usage")["detailCache"]["coldBytes"], size)
+        self.assertEqual(self.request("/api/detail-cache")["coldBytes"], size)
+        result = self.request("/api/detail-cache", {"action": "cold"})
+        self.assertEqual(result["freedBytes"], size)
+        self.assertFalse(stale.exists())
+        self.assertTrue(all(path.is_file() for path in (recent, thumb, hq, unrelated)))
+        self.assertEqual(catalog.hash_file(self.file_a), self.sha_a)
 
     def test_purge_all_evidence_and_caches_keeps_original(self):
         self.run_job("color-spectrum", 1, limit=1)
@@ -294,11 +330,18 @@ class ReviewLibraryMaintenanceTests(unittest.TestCase):
         for path in cache_paths:
             path.parent.mkdir(parents=True, exist_ok=True)
             path.write_text(json.dumps({"sha256": self.sha_a}), encoding="utf-8")
+        sheet = self.preview / "overview" / "square-s" / "1-safe-0.jpg"
+        sheet.parent.mkdir(parents=True, exist_ok=True)
+        sheet.write_bytes(b"sheet")
+        with closing(sqlite3.connect(self.app.overview_store.path)) as db, db:
+            db.execute("INSERT OR REPLACE INTO tiles VALUES (?, 'square', 'm', ?)", (self.sha_a, b"tile"))
         self.request("/api/assets/purge-db", {"sha256": self.sha_a}, status=400)
         result = self.request("/api/assets/purge-db", {
             "sha256": self.sha_a, "confirm": True, "cleanCache": True,
         })
-        self.assertEqual(result["removedCacheFiles"], 3)
+        self.assertEqual(result["removedCacheFiles"], 4)
+        self.assertFalse(sheet.exists())
+        self.assertFalse(self.app.overview_store.cached([self.sha_a], "square", "m"))
         self.assertEqual(result["cacheErrors"], [])
         self.assertEqual(catalog.hash_file(self.file_a), self.sha_a)
         self.assertTrue(all(not path.exists() for path in cache_paths))

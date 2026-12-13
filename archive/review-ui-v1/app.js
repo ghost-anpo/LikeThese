@@ -247,11 +247,7 @@ const state = {
   semanticStatus: null,
   smartCollections: { list: [], activeId: null },
   ignoreSelectorChangeUntil: 0,
-  archive: {
-    batches: [], batch: null, selected: new Set(), categories: [], categoryFilter: '',
-    categoryCounts: {}, itemOffset: 0, itemTotal: 0, itemLimit: 60,
-    itemFilters: { search: '', tag: '', sensitivity: '', conflict: false, manualPrivacy: '' }
-  }
+
 };
 const ids = [
   'library-name', 'shutdown', 'metric-unique', 'metric-pending', 'metric-error', 'metric-uncategorized', 'metric-categorized',
@@ -297,14 +293,6 @@ const ids = [
   'job-history-refresh', 'job-history-list', 'job-history-empty',
   'retry-task', 'retry-classification', 'retry-album', 'retry-preview', 'retry-start',
   'retry-include-risky', 'retry-risky-wrap', 'retry-result', 'task-preflight',
-  'archive-summary', 'archive-refresh', 'archive-batches', 'archive-empty', 'archive-detail-body',
-  'archive-categories', 'archive-dialog', 'archive-dialog-form', 'archive-dialog-category',
-  'archive-dialog-name', 'archive-dialog-root', 'archive-dialog-count', 'archive-dialog-cancel',
-  'archive-items-search', 'archive-items-tag', 'archive-tag-options', 'archive-items-sensitivity',
-  'archive-items-privacy', 'archive-items-conflict', 'archive-items-clear', 'archive-items-status',
-  'archive-previous', 'archive-next', 'archive-operations', 'archive-batch-items',
-  'archive-detail-name', 'archive-detail-meta', 'archive-items', 'archive-exclude', 'archive-execute',
-  'archive-restore-selected', 'archive-restore-all', 'archive-delete',
   'org-count-pending', 'org-count-deferred', 'org-count-done', 'org-count-all',
   'organize-category', 'organize-search', 'organize-refresh', 'organize-select-page',
   'organize-selection-count', 'organize-category-select', 'organize-categorize', 'organize-complete',
@@ -435,7 +423,7 @@ async function api(path, options = {}) {
   return payload;
 }
 
-const routedViews = new Set(['gallery', 'albums', 'people', 'review', 'insights', 'output', 'tasks', 'organize', 'archive']);
+const routedViews = new Set(['gallery', 'albums', 'people', 'review', 'insights', 'output', 'tasks', 'organize']);
 let routeReady = false;
 let routeWritePending = false;
 
@@ -478,14 +466,11 @@ function applySpace(space) {
   state.batchTriage.data = null;
   state.batchTriage.excluded.clear();
   state.duplicates = null;
-  state.archive.batch = null;
-  state.archive.selected.clear();
-  state.archive.itemOffset = 0;
   people = [];
   for (const id of [
     'gallery-grid', 'gallery-timeline', 'gallery-year-links', 'album-grid', 'album-cover-strip', 'organize-grid', 'events-grid',
     'people-grid', 'people-other-grid', 'people-hidden-grid', 'batch-grid', 'batch-buckets',
-    'duplicates-groups', 'archive-items', 'archive-batch-items'
+    'duplicates-groups'
   ]) elements[id].replaceChildren();
   elements['events-section'].hidden = true;
   elements['batch-confirm-btn'].disabled = true;
@@ -493,7 +478,6 @@ function applySpace(space) {
   placesNavState.tree = [];
   placesNavState.gpsCount = 0;
   renderPlacesDrilldown();
-  renderArchiveDetail();
   if (state.view === 'review') {
     renderReview();
   }
@@ -713,7 +697,6 @@ async function loadNavigationView(view, updateHistory = true) {
   if (view === 'albums') {
     await Promise.all([loadPlaces(), loadEvents(), loadAlbumRoute(updateHistory)]);
   }
-  if (view === 'archive') await refreshArchive();
   if (view === 'organize') await loadOrganize();
   if (view === 'review') await Promise.all([
     loadItems(state.selected), state.reviewMode === 'batch' ? loadBatchSuggestions() : null
@@ -928,185 +911,6 @@ async function selectAllFiltered() {
   for (const sha256 of result.sha256s || []) state.gallery.selected.add(sha256);
   renderGallery();
   showToast(`已选择 ${state.gallery.selected.size} 张唯一内容（每次上限 200）`);
-}
-
-function archiveDefaultName() {
-  const now = new Date();
-  const pad = (value) => String(value).padStart(2, '0');
-  return `batch-${now.getFullYear()}${pad(now.getMonth() + 1)}${pad(now.getDate())}-${pad(now.getHours())}${pad(now.getMinutes())}${pad(now.getSeconds())}`;
-}
-
-function archiveStatusLabel(status) {
-  return {
-    draft: '草稿', executing: '执行中', completed: '已归档',
-    failed: '部分失败', restored: '已撤销'
-  }[status] || status;
-}
-
-async function loadArchiveBatches() {
-  const result = await api('/api/archive/batches');
-  state.archive.batches = result.batches || [];
-  state.archive.ignoredCount = result.ignoredCount || 0;
-  state.archive.categoryCounts = result.categoryCounts || {};
-  state.archive.categories = result.categories || [];
-  state.archive.defaultRoot = result.defaultArchiveRootDisplay || result.defaultArchiveRoot || '';
-  populateArchiveCategories();
-  if (state.archive.batch && !state.archive.batches.some((batch) => batch.batchId === state.archive.batch.batchId)) {
-    state.archive.batch = null;
-  }
-  renderArchiveCategories();
-  renderArchiveBatches();
-  renderArchiveDetail();
-  await loadArchiveItems();
-}
-
-function renderArchiveCategories() {
-  const counts = state.archive.categoryCounts || {};
-  const total = Object.values(counts).reduce((sum, value) => sum + Number(value || 0), 0);
-  const cards = [
-    { value: '', label: '全部', count: total },
-    ...(state.archive.categories || []).map((category) => ({
-      value: category.value, label: category.label, count: Number(counts[category.value] || 0)
-    }))
-  ];
-  elements['archive-categories'].replaceChildren(...cards.map((card) => {
-    const button = document.createElement('button');
-    button.type = 'button';
-    button.className = `archive-category${state.archive.categoryFilter === card.value ? ' active' : ''}`;
-    const value = document.createElement('strong'); value.textContent = String(card.count);
-    const label = document.createElement('span'); label.textContent = card.label;
-    button.append(value, label);
-    button.addEventListener('click', () => guarded(async () => {
-      state.archive.categoryFilter = card.value;
-      renderArchiveCategories();
-      renderArchiveBatches();
-      await loadArchiveItems(true);
-    }));
-    return button;
-  }));
-  const ignored = state.archive.ignoredCount || 0;
-  elements['archive-summary'].textContent = `已归档 ${total} 项${ignored ? ` · 已忽略重现 ${ignored} 项` : ''} · ${state.archive.batches.length} 个批次记录`;
-}
-
-function populateArchiveCategories() {
-  const categories = state.archive.categories || [];
-  const dialogSelect = elements['archive-dialog-category'];
-  const dialogPrevious = dialogSelect.value;
-  dialogSelect.replaceChildren(...categories.map((category) => new Option(category.label, category.value)));
-  if (Array.from(dialogSelect.options).some((option) => option.value === dialogPrevious)) {
-    dialogSelect.value = dialogPrevious;
-  }
-  elements['archive-tag-options'].replaceChildren(...(state.evidenceTags || []).map((tag) => {
-    const option = document.createElement('option');
-    option.value = tag.value; option.label = `${tag.value} (${tag.count})`;
-    return option;
-  }));
-}
-
-function archiveItemFiltersActive() {
-  const filters = state.archive.itemFilters;
-  return Boolean(filters.search || filters.tag || filters.sensitivity || filters.conflict || filters.manualPrivacy);
-}
-
-async function loadArchiveItems(reset = false) {
-  if (reset) state.archive.itemOffset = 0;
-  const filters = state.archive.itemFilters;
-  const params = new URLSearchParams({
-    category: state.archive.categoryFilter,
-    search: filters.search,
-    evidenceTag: filters.tag,
-    sensitivity: filters.sensitivity,
-    conflict: filters.conflict ? '1' : '',
-    manualPrivacy: filters.manualPrivacy || '',
-    limit: state.archive.itemLimit,
-    offset: state.archive.itemOffset
-  });
-  const result = await api(`/api/archive/items?${params}`);
-  state.archive.itemTotal = result.total;
-  renderArchiveItems(result.items);
-}
-
-function renderArchiveItems(items) {
-  elements['archive-items'].replaceChildren(...items.map((item) => renderArchiveAlbumCard(item)));
-  if (!items.length) {
-    const empty = document.createElement('p'); empty.className = 'inline-empty';
-    empty.textContent = state.archive.batches.length
-      ? '当前分类与筛选下没有归档内容。'
-      : '还没有归档内容；到图库勾选后创建归档批次。';
-    elements['archive-items'].append(empty);
-  }
-  const first = state.archive.itemTotal ? state.archive.itemOffset + 1 : 0;
-  const last = Math.min(state.archive.itemOffset + items.length, state.archive.itemTotal);
-  elements['archive-items-status'].textContent = `${first}–${last} / ${state.archive.itemTotal} 项归档内容${archiveItemFiltersActive() ? '（已应用筛选）' : ''}`;
-  elements['archive-previous'].disabled = state.archive.itemOffset === 0;
-  elements['archive-next'].disabled = state.archive.itemOffset + items.length >= state.archive.itemTotal;
-}
-
-function renderArchiveAlbumCard(item) {
-  const card = document.createElement('article');
-  card.className = 'archive-item archive-album-card';
-  card.dataset.sha = item.sha256;
-  card.classList.toggle('is-sensitive', hasScreenPrivacy(item));
-  const media = document.createElement('button');
-  media.type = 'button';
-  media.className = 'archive-item-media archive-album-thumb';
-  media.setAttribute('aria-label', '查看归档内容详情');
-  const image = document.createElement('img'); image.loading = 'lazy'; image.alt = ''; image.src = thumbUrl(item.sha256);
-  media.append(image);
-  media.addEventListener('click', () => guarded(() => openArchiveItemDetail(item)));
-  const body = document.createElement('div'); body.className = 'archive-item-body';
-  const path = document.createElement('code'); path.textContent = item.relativePath;
-  const tags = [{ text: item.categoryLabel, raw: `archive:${item.category}` }];
-  if (item.projection) {
-    tags.push({
-      text: item.projection.projectedSensitivity,
-      raw: `fusion:sensitivity:${item.projection.projectedSensitivity}`,
-      sensitive: item.projection.projectedSensitivity !== 'normal'
-    });
-    for (const tag of item.projection.sources?.ocrPrivacy || []) {
-      tags.push({ text: `隐私:${ocrLabels[tag] || tag}`, raw: `ocr:privacy:${tag}`, sensitive: true });
-    }
-    if (item.projection.conflicts?.length) {
-      tags.push({ text: `冲突×${item.projection.conflicts.length}`, raw: 'conflict:sensitivity', sensitive: true });
-    }
-  }
-  const privacy = manualPrivacyTag(item);
-  if (privacyLabels[privacy]) {
-    tags.push({ text: privacyLabels[privacy], raw: `privacy:${privacy}`, sensitive: privacy !== 'normal' });
-  }
-  const meta = document.createElement('span'); meta.className = 'muted';
-  meta.textContent = `${item.batchName} · ${item.contentType}`;
-  body.append(path, sourceTagGroup('归档标签', 'main', tags), meta);
-  card.append(media, body);
-  card.addEventListener('contextmenu', (event) => {
-    if (event.shiftKey) return;
-    event.preventDefault();
-    openContextMenu(event.clientX, event.clientY, item);
-  });
-  card.draggable = true;
-  card.addEventListener('dragstart', (event) => {
-    if (state.gallery.painting) { event.preventDefault(); return; }
-    const shas = (kind === 'gallery' && state.gallery.selected.has(item.sha256) && state.gallery.selected.size > 1)
-      ? [...state.gallery.selected]
-      : [item.sha256];
-    state.dragShas = shas;
-    card.classList.add('is-dragging');
-    if (event.dataTransfer) {
-      event.dataTransfer.effectAllowed = 'move';
-      event.dataTransfer.setData('text/plain', shas.join(','));
-    }
-  });
-  card.addEventListener('dragend', () => {
-    card.classList.remove('is-dragging');
-    state.dragShas = null;
-    document.querySelectorAll('.drop-target-active').forEach((n) => n.classList.remove('drop-target-active'));
-  });
-  return card;
-}
-
-async function openArchiveItemDetail(item) {
-  const detail = await api(`/api/items/${item.sha256}`);
-  await openDetail(detail);
 }
 
 function categoryLabel(key) {
@@ -1885,207 +1689,6 @@ async function restoreOrganizeSnapshot(snapshot) {
   showView('organize');
   await loadOrganize();
   requestAnimationFrame(() => window.scrollTo({ top: Number(snapshot.scrollY) || 0, behavior: 'auto' }));
-}
-
-function archiveDefaultRoot(category) {
-  const entry = (state.archive.categories || []).find((item) => item.value === category);
-  return entry?.defaultArchiveRootDisplay || state.archive.defaultRoot || '';
-}
-
-function renderArchiveBatches() {
-  const filter = state.archive.categoryFilter;
-  const visible = state.archive.batches.filter((batch) => !filter || batch.category === filter);
-  elements['archive-batches'].replaceChildren(...visible.map((batch) => {
-    const button = document.createElement('button');
-    button.type = 'button';
-    button.className = `archive-batch${state.archive.batch?.batchId === batch.batchId ? ' active' : ''}`;
-    const counts = batch.counts || {};
-    const title = document.createElement('strong'); title.textContent = `${batch.categoryLabel} · ${batch.name}`;
-    const meta = document.createElement('span');
-    meta.textContent = `${archiveStatusLabel(batch.status)} · 待执行 ${counts.pending || 0} · 已归档 ${counts.archived || 0} · 失败 ${counts.failed || 0} · 已撤销 ${counts.restored || 0}`;
-    const root = document.createElement('code');
-    root.textContent = batch.archiveRootDisplay || batch.archiveRoot;
-    button.append(title, meta, root);
-    button.addEventListener('click', () => guarded(() => loadArchiveBatch(batch.batchId)));
-    return button;
-  }));
-  if (!visible.length) {
-    const empty = document.createElement('p'); empty.className = 'muted';
-    empty.textContent = state.archive.batches.length ? '当前分类下没有批次记录。' : '还没有归档批次。';
-    elements['archive-batches'].append(empty);
-  }
-}
-
-async function loadArchiveBatch(batchId) {
-  const batch = await api(`/api/archive/batches/${batchId}`);
-  state.archive.batch = batch;
-  state.archive.selected.clear();
-  renderArchiveBatches();
-  renderArchiveDetail();
-}
-
-function renderArchiveItem(item, isDraft) {
-  const card = document.createElement('article');
-  card.className = `archive-item archive-item-${item.state}`;
-  const media = document.createElement('div'); media.className = 'archive-item-media';
-  const image = document.createElement('img'); image.loading = 'lazy'; image.alt = ''; image.src = thumbUrl(item.sha256);
-  media.append(image);
-  const body = document.createElement('div'); body.className = 'archive-item-body';
-  const path = document.createElement('code'); path.textContent = item.relativePath;
-  const stateLabels = { pending: '待执行', archived: '已归档', restored: '已撤销', failed: '失败' };
-  const meta = document.createElement('span'); meta.className = 'muted';
-  meta.textContent = `${stateLabels[item.state] || item.state}${item.error ? ` · ${item.error}` : ''}`;
-  const selectable = (isDraft && item.state === 'pending') || item.state === 'archived';
-  const label = document.createElement('label'); label.className = 'bulk-select';
-  const checkbox = document.createElement('input'); checkbox.type = 'checkbox'; checkbox.disabled = !selectable;
-  checkbox.addEventListener('change', () => {
-    if (checkbox.checked) state.archive.selected.add(item.itemId);
-    else state.archive.selected.delete(item.itemId);
-    renderArchiveSelection();
-  });
-  const caption = document.createElement('span'); caption.textContent = isDraft ? '选择剔除' : '选择撤销';
-  label.append(checkbox, caption);
-  body.append(path, meta, label);
-  card.append(media, body);
-  return card;
-}
-
-function renderArchiveSelection() {
-  const batch = state.archive.batch;
-  const selected = state.archive.selected;
-  const items = batch?.items || [];
-  const isDraft = batch?.status === 'draft';
-  const selectedPending = items.filter((item) => selected.has(item.itemId) && item.state === 'pending').length;
-  const selectedArchived = items.filter((item) => selected.has(item.itemId) && item.state === 'archived').length;
-  elements['archive-exclude'].hidden = !isDraft;
-  elements['archive-exclude'].disabled = selectedPending === 0;
-  elements['archive-exclude'].textContent = `剔除所选${selectedPending ? `（${selectedPending}）` : ''}`;
-  elements['archive-restore-selected'].disabled = selectedArchived === 0;
-  elements['archive-restore-selected'].textContent = `撤销所选归档${selectedArchived ? `（${selectedArchived}）` : ''}`;
-  const archivedCount = batch?.counts?.archived || 0;
-  elements['archive-restore-all'].textContent = `撤销整批归档（${archivedCount}）`;
-}
-
-function renderArchiveDetail() {
-  const batch = state.archive.batch;
-  const hasBatch = Boolean(batch);
-  elements['archive-empty'].hidden = hasBatch;
-  elements['archive-detail-body'].hidden = !hasBatch;
-  if (!batch) return;
-  const counts = batch.counts || {};
-  elements['archive-detail-name'].textContent = `${batch.categoryLabel} · ${batch.name} · ${archiveStatusLabel(batch.status)}`;
-  elements['archive-detail-meta'].textContent = `${batch.archiveRootDisplay || batch.archiveRoot} · 待执行 ${counts.pending || 0} · 已归档 ${counts.archived || 0} · 失败 ${counts.failed || 0} · 已撤销 ${counts.restored || 0} · 创建于 ${batch.createdAt}`;
-  const isDraft = batch.status === 'draft';
-  elements['archive-execute'].hidden = !(isDraft || batch.status === 'failed');
-  elements['archive-execute'].disabled = !((counts.pending || 0) > 0);
-  elements['archive-execute'].textContent = batch.status === 'failed' ? '重试待执行项' : '执行归档';
-  elements['archive-delete'].hidden = !isDraft;
-  elements['archive-restore-all'].hidden = !(counts.archived > 0);
-  elements['archive-restore-selected'].hidden = !(counts.archived > 0);
-  renderArchiveSelection();
-  const items = (batch.items || []).slice(0, 500);
-  elements['archive-batch-items'].replaceChildren(...items.map((item) => renderArchiveItem(item, isDraft)));
-  if ((batch.items || []).length > items.length) {
-    const note = document.createElement('p'); note.className = 'muted';
-    note.textContent = `仅显示前 ${items.length} 项，共 ${batch.items.length} 项。`;
-    elements['archive-batch-items'].append(note);
-  }
-}
-
-async function refreshArchive() {
-  const currentId = state.archive.batch?.batchId || null;
-  await loadArchiveBatches();
-  if (currentId && state.archive.batches.some((batch) => batch.batchId === currentId)) {
-    await loadArchiveBatch(currentId);
-  }
-}
-
-function openArchiveDialog() {
-  const sha256s = [...state.gallery.selected];
-  if (!sha256s.length) return;
-  state.archive.pendingShas = sha256s;
-  elements['archive-dialog-count'].textContent = `已选择 ${sha256s.length} 个唯一内容；创建草稿后仍可逐项剔除。`;
-  elements['archive-dialog-name'].value = archiveDefaultName();
-  if (!elements['archive-dialog-category'].value && (state.archive.categories || []).length) {
-    elements['archive-dialog-category'].value = state.archive.categories[0].value;
-  }
-  const category = elements['archive-dialog-category'].value || 'artwork';
-  const defaultRoot = archiveDefaultRoot(category);
-  state.archive.lastDialogRoot = defaultRoot;
-  elements['archive-dialog-root'].value = defaultRoot;
-  elements['archive-dialog'].hidden = false;
-  elements['archive-dialog-name'].focus();
-  elements['archive-dialog-name'].select();
-}
-
-function closeArchiveDialog() {
-  elements['archive-dialog'].hidden = true;
-  state.archive.pendingShas = null;
-}
-
-async function submitArchiveDialog(event) {
-  event.preventDefault();
-  const sha256s = state.archive.pendingShas || [];
-  if (!sha256s.length) { closeArchiveDialog(); return; }
-  const result = await api('/api/archive/batches', {
-    method: 'POST',
-    body: JSON.stringify({
-      name: elements['archive-dialog-name'].value.trim(),
-      sha256s,
-      archiveRoot: elements['archive-dialog-root'].value.trim(),
-      category: elements['archive-dialog-category'].value,
-      note: ''
-    })
-  });
-  state.gallery.selected.clear();
-  renderGallerySelection();
-  closeArchiveDialog();
-  showToast(`已创建${result.categoryLabel}草稿批次：${result.name}（${result.itemCount} 个路径）`);
-  switchView('archive');
-  elements['archive-operations'].open = true;
-  await loadArchiveBatches();
-  await loadArchiveBatch(result.batchId);
-  await loadGallery();
-}
-
-async function excludeArchiveSelection() {
-  const batch = state.archive.batch; if (!batch) return;
-  const itemIds = [...state.archive.selected];
-  if (!itemIds.length) return;
-  const result = await api(`/api/archive/batches/${batch.batchId}/exclude`, {
-    method: 'POST', body: JSON.stringify({ itemIds })
-  });
-  showToast(`已从草稿剔除 ${result.removed} 项`);
-  await loadArchiveBatch(batch.batchId);
-  await loadArchiveBatches();
-}
-
-async function deleteArchiveBatch() {
-  const batch = state.archive.batch; if (!batch) return;
-  if (!confirm(`删除草稿批次“${batch.name}”？不会改动任何图片文件。`)) return;
-  await api(`/api/archive/batches/${batch.batchId}`, { method: 'DELETE' });
-  state.archive.batch = null;
-  showToast('已删除草稿批次');
-  await loadArchiveBatches();
-}
-
-async function executeArchiveBatch() {
-  const batch = state.archive.batch; if (!batch) return;
-  const pending = batch.counts?.pending || 0;
-  if (!pending) { showToast('没有待执行的项目', true); return; }
-  if (!confirm(`执行归档：移动 ${pending} 个路径到\n${batch.archiveRootDisplay || batch.archiveRoot}\n\n逐文件 SHA-256 校验，失败自动跳过；之后可单张撤销。`)) return;
-  await startTask('archive-execute', { batchId: batch.batchId }, true);
-}
-
-async function restoreArchiveSelection(all = false) {
-  const batch = state.archive.batch; if (!batch) return;
-  const archived = batch.counts?.archived || 0;
-  if (!archived) return;
-  const itemIds = all ? [] : [...state.archive.selected];
-  if (!all && !itemIds.length) { showToast('请先选择要撤销的归档项', true); return; }
-  const scope = all ? `整批 ${archived} 项` : `所选 ${itemIds.length} 项`;
-  if (!confirm(`撤销归档：把${scope}校验后移回原路径？`)) return;
-  await startTask('archive-restore', { batchId: batch.batchId, itemIds }, true);
 }
 
 function populateOutputControls() {
@@ -4536,7 +4139,6 @@ function updateTaskForm() {
   }
   let note = baseNote + timingNote;
   if (visible.includes('scope') && !['vlm-safety-arbiter', 'clipstral-index'].includes(name)) {
-    note += ' 归档范围可选：仅未归档（默认）、仅已归档或全部；分类范围可选：未分类（默认）、已分类或全部；已归档文件会直接从归档目录读取。';
   }
   elements['task-note'].textContent = note;
   document.querySelectorAll('[data-task-option]').forEach((field) => { field.hidden = !visible.includes(field.dataset.taskOption); });
@@ -5435,68 +5037,6 @@ for (const id of ['output-exclude-gray-false-positives', 'output-include-wd-miss
     if (elements['output-mode'].value === 'album' && elements['output-target'].value.trim()) await planOutput();
   }));
 }
-elements['archive-refresh'].addEventListener('click', () => guarded(refreshArchive));
-elements['archive-items-search'].addEventListener('input', () => {
-  clearTimeout(elements['archive-items-search'].timer);
-  elements['archive-items-search'].timer = setTimeout(() => {
-    state.archive.itemFilters.search = elements['archive-items-search'].value.trim();
-    guarded(() => loadArchiveItems(true));
-  }, 280);
-});
-elements['archive-items-tag'].addEventListener('input', () => {
-  clearTimeout(elements['archive-items-tag'].timer);
-  elements['archive-items-tag'].timer = setTimeout(() => {
-    state.archive.itemFilters.tag = elements['archive-items-tag'].value.trim();
-    guarded(() => loadArchiveItems(true));
-  }, 220);
-});
-elements['archive-items-sensitivity'].addEventListener('change', () => {
-  state.archive.itemFilters.sensitivity = elements['archive-items-sensitivity'].value;
-  guarded(() => loadArchiveItems(true));
-});
-elements['archive-items-privacy'].addEventListener('change', () => {
-  state.archive.itemFilters.manualPrivacy = elements['archive-items-privacy'].value;
-  guarded(() => loadArchiveItems(true));
-});
-elements['archive-items-conflict'].addEventListener('change', () => {
-  state.archive.itemFilters.conflict = elements['archive-items-conflict'].checked;
-  guarded(() => loadArchiveItems(true));
-});
-elements['archive-items-clear'].addEventListener('click', () => guarded(async () => {
-  state.archive.itemFilters = { search: '', tag: '', sensitivity: '', conflict: false, manualPrivacy: '' };
-  elements['archive-items-search'].value = '';
-  elements['archive-items-tag'].value = '';
-  elements['archive-items-sensitivity'].value = '';
-  elements['archive-items-privacy'].value = '';
-  elements['archive-items-conflict'].checked = false;
-  await loadArchiveItems(true);
-}));
-elements['archive-previous'].addEventListener('click', () => {
-  state.archive.itemOffset = Math.max(0, state.archive.itemOffset - state.archive.itemLimit);
-  guarded(() => loadArchiveItems());
-});
-elements['archive-next'].addEventListener('click', () => {
-  state.archive.itemOffset += state.archive.itemLimit;
-  guarded(() => loadArchiveItems());
-});
-elements['archive-dialog-cancel'].addEventListener('click', closeArchiveDialog);
-elements['archive-dialog'].addEventListener('click', (event) => {
-  if (event.target === elements['archive-dialog']) closeArchiveDialog();
-});
-elements['archive-dialog-category'].addEventListener('change', () => {
-  const current = elements['archive-dialog-root'].value.trim();
-  if (!current || current === state.archive.lastDialogRoot) {
-    const defaultRoot = archiveDefaultRoot(elements['archive-dialog-category'].value);
-    state.archive.lastDialogRoot = defaultRoot;
-    elements['archive-dialog-root'].value = defaultRoot;
-  }
-});
-elements['archive-dialog-form'].addEventListener('submit', (event) => guarded(() => submitArchiveDialog(event)));
-elements['archive-exclude'].addEventListener('click', () => guarded(excludeArchiveSelection));
-elements['archive-execute'].addEventListener('click', () => guarded(executeArchiveBatch));
-elements['archive-delete'].addEventListener('click', () => guarded(deleteArchiveBatch));
-elements['archive-restore-selected'].addEventListener('click', () => guarded(() => restoreArchiveSelection(false)));
-elements['archive-restore-all'].addEventListener('click', () => guarded(() => restoreArchiveSelection(true)));
 document.querySelectorAll('[data-org-status]').forEach((button) => button.addEventListener('click', () => {
   document.querySelectorAll('[data-org-status]').forEach((item) => item.classList.toggle('active', item === button));
   state.organize.status = button.dataset.orgStatus;
@@ -5750,7 +5290,6 @@ document.addEventListener('keydown', (event) => {
   if (!event.repeat && event.key.toLowerCase() === 'p') { event.preventDefault(); applyPrivacyBlur(!state.privacyBlur); return; }
   if (event.key === '?') { toggleShortcutHelp(); return; }
   if (event.key === 'Escape') {
-    if (!elements['archive-dialog'].hidden) { closeArchiveDialog(); return; }
     toggleShortcutHelp(false); closeExpandedPreview(); return;
   }
   if (event.key.toLowerCase() === 'u') { if (!event.repeat) guarded(undoLastAction); return; }
@@ -8602,7 +8141,6 @@ function findItemBySha(sha) {
     state.organize.items,
     state.items,
     state.batchTriage?.data?.items,
-    state.archive?.items
   ];
   for (const pool of pools) {
     if (!Array.isArray(pool)) continue;
@@ -8696,7 +8234,7 @@ async function initialize() {
       restoreBrowsePosition(snapshot);
     });
   }
-  const secondaryLoads = [loadSpaceSidebar(view), loadQueueOverview(), loadArchiveBatches(), pollJob()];
+  const secondaryLoads = [loadSpaceSidebar(view), loadQueueOverview(), pollJob()];
   if (view !== 'review') secondaryLoads.push(loadItems());
   if (view !== 'tasks') secondaryLoads.push(loadFailures(), loadJobHistory());
   await Promise.allSettled(secondaryLoads);

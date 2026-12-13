@@ -27,14 +27,13 @@ import unicodedata
 from concurrent.futures import ThreadPoolExecutor
 from datetime import datetime, timezone
 from pathlib import Path
+from rendered_pixels import visible_pixels
+
+from platform_compat import fast_temp_dir, lock_file, onnx_providers, unlock_file
 
 from library_scope import worker_connection
+from worker_handoff import ResultBatches
 from typing import Any, Iterable
-
-try:
-    import fcntl
-except ImportError:  # pragma: no cover - Windows only imports this module for tests
-    fcntl = None  # type: ignore[assignment]
 
 try:
     import catalog
@@ -44,6 +43,8 @@ try:
     import heif_decode
 except ImportError:  # pragma: no cover
     from . import heif_decode
+from PIL import Image
+
 try:
     import timing_events
 except ImportError:  # pragma: no cover
@@ -66,7 +67,7 @@ ADAPTIVE_OOM_SIDES = (2048, 1536, 1280, 1024, 768, 640, 512)
 ADAPTIVE_RESIZE_POLICY_VERSION = "ort-arena-oom-v2"
 ORIENTATION_THRESHOLD = 0.80
 ORIENTATION_GAIN = 0.08
-REC_BATCH_SIZE = 32
+REC_BATCH_SIZE = 8 if sys.platform == "darwin" else 32
 MAX_CONSECUTIVE_GPU_MEMORY_FAILURES = 3
 SHA256_RE = re.compile(r"^[0-9a-f]{64}$")
 EMAIL_RE = re.compile(r"(?<![\w.+-])[A-Z0-9._%+-]+@[A-Z0-9.-]+\.[A-Z]{2,}(?![\w.-])", re.I)
@@ -117,12 +118,10 @@ class ImageDecodeError(RuntimeError):
 def exclusive_process_lock(path: Path):
     """Reject a second OCR process instead of competing for the same GPU."""
     resolved = path.expanduser().resolve()
-    if fcntl is None:
-        raise RuntimeError("text-scan process locking requires WSL/Linux")
     resolved.parent.mkdir(parents=True, exist_ok=True)
     with resolved.open("a+", encoding="utf-8") as stream:
         try:
-            fcntl.flock(stream.fileno(), fcntl.LOCK_EX | fcntl.LOCK_NB)
+            lock_file(stream, blocking=False)
         except BlockingIOError as error:
             raise RuntimeError(
                 "another text-scan process is already running; wait for it or stop it first"
@@ -134,7 +133,7 @@ def exclusive_process_lock(path: Path):
         try:
             yield
         finally:
-            fcntl.flock(stream.fileno(), fcntl.LOCK_UN)
+            unlock_file(stream)
 
 
 def utc_now() -> str:
@@ -155,7 +154,7 @@ def file_sha256(path: Path) -> str:
 
 def atomic_json(path: Path, value: Any) -> None:
     path.parent.mkdir(parents=True, exist_ok=True)
-    temporary = path.with_name(f".{path.name}.{uuid.uuid4().hex}.tmp")
+    temporary = path.with_name(f".{uuid.uuid4().hex}.tmp")
     try:
         with temporary.open("w", encoding="utf-8", newline="\n") as stream:
             json.dump(value, stream, ensure_ascii=False, separators=(",", ":"))
@@ -288,12 +287,12 @@ def select_candidates(
         conditions.append(
             "NOT EXISTS (SELECT 1 FROM specialized_analysis sa "
             "WHERE sa.source_id = assets.source_id AND sa.sha256 = assets.sha256 "
-            "AND sa.model_id = ? AND sa.model_revision = ? "
+            "AND sa.analysis_kind = ? AND sa.model_id = ? AND sa.model_revision = ? "
             "AND sa.preprocessing_version = ? AND sa.status = 'succeeded' "
             "AND COALESCE(json_extract(sa.result_json, '$.recognizedTextPersisted'), 0) = 1 "
             "AND COALESCE(json_extract(sa.result_json, '$.ocrSidecar.relativePath'), '') <> '')"
         )
-        parameters.extend([ANALYZER_ID, revision, PREPROCESSING_VERSION])
+        parameters.extend([ANALYSIS_KIND, ANALYZER_ID, revision, PREPROCESSING_VERSION])
     rows = connection.execute(
         "SELECT sha256, MIN(relative_path) AS relative_path FROM assets WHERE "
         + " AND ".join(conditions)
@@ -348,7 +347,7 @@ def save_catalog_record(
           status, label_data_sha256, analyzed_at, error, analysis_kind,
           result_schema_version, result_json, artifact_versions_json
         ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
-        ON CONFLICT(source_id, sha256, model_id, model_revision, preprocessing_version)
+        ON CONFLICT(source_id, sha256, analysis_kind, model_id, model_revision, preprocessing_version)
         DO UPDATE SET provider = excluded.provider, status = excluded.status,
           label_data_sha256 = excluded.label_data_sha256,
           analyzed_at = excluded.analyzed_at, error = excluded.error,
@@ -417,29 +416,29 @@ def normalize_box(value: Any) -> list[list[int]] | None:
 def load_image_bgr(path: Path) -> Any:
     try:
         import numpy as np
-        from PIL import Image, ImageOps
+        from PIL import Image
     except ImportError as error:
         raise RuntimeError("numpy and Pillow are required") from error
     data = path.read_bytes()
     try:
         with Image.open(io.BytesIO(data)) as source:
             source.load()
-            image = ImageOps.exif_transpose(source).convert("RGB")
+            image = visible_pixels(source)
             return np.ascontiguousarray(np.asarray(image)[:, :, ::-1])
+    except Image.DecompressionBombError:
+        raise
     except Exception as pillow_error:
         if path.suffix.casefold() in {".heic", ".heif"}:
-            ram_root = Path("/dev/shm")
-            if ram_root.is_dir():
-                try:
-                    with tempfile.TemporaryDirectory(prefix="image-library-heif-", dir=ram_root) as directory:
-                        decoded_path = Path(directory) / "frame.png"
-                        if heif_decode.decode_heif(path, decoded_path):
-                            with Image.open(decoded_path) as source:
-                                source.load()
-                                image = source.convert("RGB")
-                                return np.ascontiguousarray(np.asarray(image)[:, :, ::-1])
-                except (FileNotFoundError, OSError, subprocess.SubprocessError):
-                    pass
+            try:
+                with tempfile.TemporaryDirectory(prefix="image-library-heif-", dir=fast_temp_dir()) as directory:
+                    decoded_path = Path(directory) / "frame.png"
+                    if heif_decode.decode_heif(path, decoded_path):
+                        with Image.open(decoded_path) as source:
+                            source.load()
+                            image = visible_pixels(source)
+                            return np.ascontiguousarray(np.asarray(image)[:, :, ::-1])
+            except (FileNotFoundError, OSError, subprocess.SubprocessError):
+                pass
         process = subprocess.run(
             [
                 "ffmpeg", "-nostdin", "-hide_banner", "-loglevel", "error",
@@ -452,7 +451,7 @@ def load_image_bgr(path: Path) -> Any:
             raise ImageDecodeError("image decode failed") from pillow_error
         with Image.open(io.BytesIO(process.stdout)) as source:
             source.load()
-            image = source.convert("RGB")
+            image = visible_pixels(source)
             return np.ascontiguousarray(np.asarray(image)[:, :, ::-1])
     finally:
         del data
@@ -614,14 +613,16 @@ class OcrEngine:
         try:
             import onnxruntime as ort
         except ImportError as error:
-            raise RuntimeError("text-scan venv is missing onnxruntime-gpu") from error
-        if hasattr(ort, "preload_dlls"):
+            raise RuntimeError("text-scan venv is missing onnxruntime") from error
+        if sys.platform != "darwin" and hasattr(ort, "preload_dlls"):
             ort.preload_dlls(directory="")
         if hasattr(ort, "set_default_logger_severity"):
             # Suppress noisy C++ BFC-arena stderr lines during expected adaptive OOM retries;
             # unrecoverable errors still raise Python exceptions and are logged by the worker.
             ort.set_default_logger_severity(4)
-        if "CUDAExecutionProvider" not in ort.get_available_providers():
+        # CoreML compilation of these graphs can exhaust unified memory on 16 GB Macs.
+        providers = onnx_providers(ort, coreml=False)
+        if sys.platform == "linux" and "CUDAExecutionProvider" not in providers:
             raise RuntimeError("CUDAExecutionProvider is unavailable; refusing silent CPU fallback")
         self.max_side = int(max_side)
         self.orientation_mode = orientation_mode
@@ -629,21 +630,25 @@ class OcrEngine:
         # Paddle creates one ORT session for detection and one for recognition.
         # Split the requested process budget between their CUDA memory arenas.
         self.session_gpu_memory_limit_mib = max(512, self.gpu_memory_limit_mib // 2)
-        self.cuda_options = {
+        cuda_options = {
             "device_id": 0,
             "gpu_mem_limit": self.session_gpu_memory_limit_mib * 1024 * 1024,
             # Variable-size images should not reserve more arena space than requested.
             "arena_extend_strategy": "kSameAsRequested",
         }
+        options = [cuda_options if provider == "CUDAExecutionProvider" else {} for provider in providers]
         probe = ort.InferenceSession(
             str(self.detection_model_dir / "inference.onnx"),
-            providers=["CUDAExecutionProvider"],
-            provider_options=[self.cuda_options],
+            providers=providers,
+            provider_options=options,
         )
-        if probe.get_providers()[0] != "CUDAExecutionProvider":
+        self.providers = probe.get_providers()
+        self.provider = self.providers[0]
+        if sys.platform == "linux" and self.provider != "CUDAExecutionProvider":
             raise RuntimeError("ONNX Runtime silently fell back from CUDA to CPU")
+        self.provider_options = [cuda_options if provider == "CUDAExecutionProvider" else {}
+                                 for provider in self.providers]
         del probe
-        self.provider = "CUDAExecutionProvider"
         self._pipeline_has_success = False
         self._pipeline_needs_reset = False
         self.pipeline = self._create_pipeline()
@@ -658,13 +663,13 @@ class OcrEngine:
             text_recognition_model_dir=str(self.recognition_model_dir),
             engine="onnxruntime",
             engine_config={
-                "providers": ["CUDAExecutionProvider"],
-                "provider_options": [self.cuda_options],
+                "providers": self.providers,
+                "provider_options": self.provider_options,
                 "execution_mode": "sequential",
                 "intra_op_num_threads": 1,
                 "inter_op_num_threads": 1,
             },
-            device="gpu:0",
+            device="gpu:0" if self.provider == "CUDAExecutionProvider" else "cpu",
             text_recognition_batch_size=REC_BATCH_SIZE,
             text_det_limit_side_len=self.max_side,
             text_det_limit_type="max",
@@ -990,6 +995,40 @@ def source_storage(output_root: Path, source_identity: str) -> tuple[str, Path]:
     return source_key, output_root / source_key
 
 
+def ocr_evidence(connection: sqlite3.Connection, source_id: int, sha256: str) -> sqlite3.Row | None:
+    return connection.execute(
+        "SELECT result_json, model_revision, analyzed_at FROM specialized_analysis "
+        "WHERE source_id = ? AND sha256 = ? AND analysis_kind = 'text_safety_ocr' "
+        "AND status = 'succeeded' "
+        "AND COALESCE(json_extract(result_json, '$.ocrSidecar.relativePath'), '') <> '' "
+        "ORDER BY analyzed_at DESC, id DESC LIMIT 1",
+        (source_id, sha256),
+    ).fetchone()
+
+
+def load_sidecar(connection: sqlite3.Connection, source_id: int, item: dict[str, Any], root: Path) -> dict[str, Any]:
+    evidence = ocr_evidence(connection, source_id, item["sha256"])
+    if evidence is None:
+        raise FileNotFoundError("ocr_evidence_missing")
+    result = json.loads(str(evidence["result_json"] or "{}"))
+    relative = normalize_relative_path(str((result.get("ocrSidecar") or {}).get("relativePath", "")))
+    if not relative:
+        raise FileNotFoundError("ocr_sidecar_reference_missing")
+    unresolved = root / relative
+    path = unresolved.resolve(strict=True)
+    if path == root or not path.is_relative_to(root) or not path.is_file():
+        raise ValueError("ocr_sidecar_escaped_root")
+    sidecar = json.loads(path.read_text(encoding="utf-8"))
+    if int(sidecar.get("schemaVersion", 0)) != SIDECAR_SCHEMA_VERSION:
+        raise ValueError("ocr_sidecar_schema_mismatch")
+    if str(sidecar.get("sha256", "")).lower() != item["sha256"]:
+        raise ValueError("ocr_sidecar_sha_mismatch")
+    lines = sidecar.get("lines")
+    if not isinstance(lines, list):
+        raise ValueError("ocr_sidecar_lines_invalid")
+    return {"sidecar": sidecar, "relativePath": relative, "ocrEvidenceRevision": str(evidence["model_revision"])}
+
+
 def sidecar_relative_path(relative_path: str) -> str:
     normalized = normalize_relative_path(relative_path)
     if not normalized:
@@ -1090,6 +1129,17 @@ def scan_signature(rules: dict[str, Any], orientation: str, quality: str) -> dic
     return {**signature, "orientationMode": orientation, "inputQuality": quality, "orientationPolicyVersion": 1}
 
 
+def backfill_scan_index(connection, source_identity, output_root, rules_path, orientation, quality):
+    source_id = catalog.get_source_id(connection, source_identity)
+    rules, rules_sha = load_rules(rules_path)
+    signature = scan_signature(rules, orientation, quality)
+    key, storage = source_storage(output_root, source_identity)
+    index = load_index(storage / "index.json", key)
+    return backfill_index_records(
+        connection, source_id, index, signature, rules_sha, analysis_revision(signature, rules_sha),
+    )
+
+
 def command_analyze_unlocked(arguments: argparse.Namespace) -> int:
     rules, rules_sha256 = load_rules(Path(arguments.rules))
     orientation = getattr(arguments, "orientation_mode", "auto")
@@ -1098,7 +1148,9 @@ def command_analyze_unlocked(arguments: argparse.Namespace) -> int:
     revision = analysis_revision(signature, rules_sha256)
     output_root = Path(arguments.output_root).expanduser().resolve()
     sidecar_root = Path(arguments.sidecar_root).expanduser().resolve()
-    connection, database_path = catalog.connect_database(arguments.database)
+    database_path = arguments.database
+    connection = worker_connection(database_path, readonly=True)
+    output = ResultBatches(connection, arguments.worker_run, ("specialized_analysis",))
     try:
         source = source_record(connection, arguments.source_identity)
         source_id = int(source["id"])
@@ -1107,13 +1159,6 @@ def command_analyze_unlocked(arguments: argparse.Namespace) -> int:
             raise ValueError("text-scan output cannot be inside the image source")
         if sidecar_root == source_root or sidecar_root.is_relative_to(source_root):
             raise ValueError("OCR sidecar root cannot be inside the read-only image source")
-        sidecar_root.mkdir(parents=True, exist_ok=True)
-        source_key, storage = source_storage(output_root, arguments.source_identity)
-        index_path = storage / "index.json"
-        index = load_index(index_path, source_key)
-        imported = backfill_index_records(
-            connection, source_id, index, signature, rules_sha256, revision,
-        )
         candidates = select_candidates(connection, source_id, arguments, revision)
         if not candidates:
             print("Text scan: 0 eligible images")
@@ -1133,8 +1178,6 @@ def command_analyze_unlocked(arguments: argparse.Namespace) -> int:
             profile_key=revision, provider=getattr(engine, "provider", ""),
         )
         run_id = datetime.now(timezone.utc).strftime("%Y%m%dT%H%M%SZ") + "-" + uuid.uuid4().hex[:8]
-        run_path = storage / "runs" / f"{run_id}.jsonl"
-        run_path.parent.mkdir(parents=True, exist_ok=True)
         workers = max(1, int(getattr(arguments, "workers", 4) or 4))
         pace_ms = max(0, int(getattr(arguments, "pace_ms", 0) or 0))
         print(
@@ -1143,8 +1186,6 @@ def command_analyze_unlocked(arguments: argparse.Namespace) -> int:
             f"catalog labels=versioned; OCR text sidecars={sidecar_root}; max-side={engine.max_side}; "
             f"GPU arena budget={engine.gpu_memory_limit_mib} MiB total ({engine.session_gpu_memory_limit_mib} MiB/session)"
         )
-        if imported:
-            print(f"Imported {imported} safe label record(s) from the prior local text-scan index")
         succeeded = 0
         failed = 0
         consecutive_gpu_failures = 0
@@ -1168,141 +1209,127 @@ def command_analyze_unlocked(arguments: argparse.Namespace) -> int:
             except Exception as err:
                 return sha, rel, None, None, None, {}, err
 
-        pending_records = []
         chunk_size = max(4, workers * 2)
         with (
-            run_path.open("a", encoding="utf-8", newline="\n") as run_stream,
             contextlib.closing(worker_connection(database_path, readonly=True, check_same_thread=False)) as decoder_connection,
+            ThreadPoolExecutor(max_workers=workers) as pool,
         ):
-            def checkpoint() -> None:
-                if not pending_records:
-                    return
-                run_stream.flush()
-                os.fsync(run_stream.fileno())
-                with connection:
-                    for record in pending_records:
-                        save_catalog_record(connection, source_id, record, revision, commit=False)
-                pending_records.clear()
-
-            try:
-                with ThreadPoolExecutor(max_workers=workers) as pool:
-                    item_number = 0
-                    for start in range(0, total, chunk_size):
-                        chunk = candidates[start:start + chunk_size]
-                        # Start OCR as soon as the first ordered decode is ready.
-                        for sha256, relative_path, path, image, original_size, previous, decode_error in pool.map(decode_one, chunk):
-                            item_number += 1
-                            lines = None
-                            preprocessing = None
-                            item_started = time.monotonic()
-                            item_status = "failed"
-                            item_error = ""
-                            try:
-                                if decode_error is not None:
-                                    raise decode_error
-                                lines, preprocessing = engine.extract_lines_adaptive(image)
-                                preprocessing["inputSource"] = "original"
-                                if original_size is not None:
-                                    use_original = quality == "auto" and needs_original_resolution(lines, previous, rules)
-                                    if use_original:
-                                        lines, preprocessing = engine.extract_lines_adaptive(load_image_bgr(path))
-                                        preprocessing["inputSource"] = "original_fallback"
-                                    else:
-                                        width, height = original_size
-                                        rescale_line_boxes(lines, width / image.shape[1], height / image.shape[0])
-                                        preprocessing["inputSource"] = "hq_cache"
-                                sidecar_relative = sidecar_relative_path(relative_path)
-                                sidecar = build_sidecar(
-                                    sha256, relative_path, run_id, engine, signature, lines, preprocessing,
-                                )
-                                atomic_json(sidecar_root / sidecar_relative, sidecar)
-                                analysis = analyze_ephemeral_text(lines, rules)
-                                analysis["ocrStats"].update(preprocessing)
-                                record = build_record(
-                                    sha256, relative_path, run_id, engine, signature, rules_sha256,
-                                    analysis, None, sidecar_relative,
-                                )
-                                succeeded += 1
-                                item_status = "succeeded"
-                                print(
-                                    f"[{item_number}/{total}] {sha256[:12]} "
-                                    f"regions={analysis['ocrStats']['acceptedRegionCount']} "
-                                    f"privacy={len(analysis['privacyTags'])} adult={len(analysis['adultTags'])} "
-                                    f"max-side={preprocessing['appliedMaxSide']} "
-                                    f"gpu-retries={preprocessing['gpuMemoryRetryCount']}"
-                                    + (" gpu-session=recreated" if preprocessing["gpuSessionRebuilt"] else ""),
-                                    flush=True,
-                                )
-                            except Exception as error:
-                                failed += 1
-                                if isinstance(error, ValueError):
-                                    error_code = "source_changed"
-                                elif isinstance(error, ImageDecodeError):
-                                    error_code = "image_decode_failed"
-                                elif is_ort_cuda_memory_error(error):
-                                    error_code = "ocr_gpu_memory_exhausted"
-                                else:
-                                    error_code = f"ocr_inference_failed:{type(error).__name__}"
-                                item_error = error_code
-                                record = build_record(
-                                    sha256, relative_path, run_id, engine, signature, rules_sha256, None, error_code,
-                                )
-                                print(f"[{item_number}/{total}] {sha256[:12]} ERROR {error_code}", file=sys.stderr, flush=True)
-                            finally:
-                                if lines is not None:
-                                    for line in lines:
-                                        line.clear()
-                                    lines.clear()
-                                del lines, image, preprocessing
-                            run_stream.write(compact_json(record) + "\n")
-                            pending_records.append(record)
-                            index["records"][sha256] = record
-                            index["updatedAt"] = record["analyzedAt"]
-                            if item_number % 32 == 0 or item_number == total:
-                                checkpoint()
-                            timing_events.item(
-                                analysis_kind=ANALYSIS_KIND, task="text-scan", status=item_status,
-                                seconds=time.monotonic() - item_started, index=item_number,
-                                total=total, model_id=ocr_model_id,
-                                model_revision=ocr_model_revision, profile_key=revision,
-                                provider=getattr(engine, "provider", ""), error_code=item_error,
-                            )
-                            if item_error == "ocr_gpu_memory_exhausted":
-                                consecutive_gpu_failures += 1
+            item_number = 0
+            for start in range(0, total, chunk_size):
+                chunk = candidates[start:start + chunk_size]
+                # Start OCR as soon as the first ordered decode is ready.
+                for sha256, relative_path, path, image, original_size, previous, decode_error in pool.map(decode_one, chunk):
+                    item_number += 1
+                    lines = None
+                    preprocessing = None
+                    sidecar = None
+                    item_started = time.monotonic()
+                    item_status = "failed"
+                    item_error = ""
+                    try:
+                        if decode_error is not None:
+                            raise decode_error
+                        lines, preprocessing = engine.extract_lines_adaptive(image)
+                        preprocessing["inputSource"] = "original"
+                        if original_size is not None:
+                            use_original = quality == "auto" and needs_original_resolution(lines, previous, rules)
+                            if use_original:
+                                lines, preprocessing = engine.extract_lines_adaptive(load_image_bgr(path))
+                                preprocessing["inputSource"] = "original_fallback"
                             else:
-                                consecutive_gpu_failures = 0
-                            if consecutive_gpu_failures >= MAX_CONSECUTIVE_GPU_MEMORY_FAILURES:
-                                print(
-                                    "Text scan halted after consecutive CUDA allocation failures; "
-                                    "completed OCR results are saved",
-                                    file=sys.stderr, flush=True,
-                                )
-                                return 2
-                            if pace_ms > 0:
-                                time.sleep(pace_ms / 1000.0)
-            finally:
-                checkpoint()
-                atomic_json(index_path, index)
-        print(f"Text scan complete: succeeded={succeeded}; failed={failed}; output={storage}")
+                                width, height = original_size
+                                rescale_line_boxes(lines, width / image.shape[1], height / image.shape[0])
+                                preprocessing["inputSource"] = "hq_cache"
+                        sidecar_relative = sidecar_relative_path(relative_path)
+                        sidecar = build_sidecar(
+                            sha256, relative_path, run_id, engine, signature, lines, preprocessing,
+                        )
+                        analysis = analyze_ephemeral_text(lines, rules)
+                        analysis["ocrStats"].update(preprocessing)
+                        record = build_record(
+                            sha256, relative_path, run_id, engine, signature, rules_sha256,
+                            analysis, None, sidecar_relative,
+                        )
+                        succeeded += 1
+                        item_status = "succeeded"
+                        print(
+                            f"[{item_number}/{total}] {sha256[:12]} "
+                            f"regions={analysis['ocrStats']['acceptedRegionCount']} "
+                            f"privacy={len(analysis['privacyTags'])} adult={len(analysis['adultTags'])} "
+                            f"max-side={preprocessing['appliedMaxSide']} "
+                            f"gpu-retries={preprocessing['gpuMemoryRetryCount']}"
+                            + (" gpu-session=recreated" if preprocessing["gpuSessionRebuilt"] else ""),
+                            flush=True,
+                        )
+                    except Image.DecompressionBombError:
+                        timing_events.skip_large_image(sha256)
+                        continue
+                    except Exception as error:
+                        failed += 1
+                        if isinstance(error, ValueError):
+                            error_code = "source_changed"
+                        elif isinstance(error, ImageDecodeError):
+                            error_code = "image_decode_failed"
+                        elif is_ort_cuda_memory_error(error):
+                            error_code = "ocr_gpu_memory_exhausted"
+                        else:
+                            error_code = f"ocr_inference_failed:{type(error).__name__}"
+                        item_error = error_code
+                        record = build_record(
+                            sha256, relative_path, run_id, engine, signature, rules_sha256, None, error_code,
+                        )
+                        print(f"[{item_number}/{total}] {sha256[:12]} ERROR {error_code}", file=sys.stderr, flush=True)
+                    finally:
+                        if lines is not None:
+                            for line in lines:
+                                line.clear()
+                            lines.clear()
+                        del lines, image, preprocessing
+                    with output.writing():
+                        if item_status == "succeeded":
+                            atomic_json(output.artifacts / "sidecars" / sidecar_relative, sidecar)
+                        save_catalog_record(output.db, source_id, record, revision, commit=False)
+                        output.artifacts.mkdir(exist_ok=True)
+                        with (output.artifacts / f"{run_id}.jsonl").open("a", encoding="utf-8") as stream:
+                            stream.write(compact_json(record) + "\n")
+                    timing_events.item(
+                        analysis_kind=ANALYSIS_KIND, task="text-scan", status=item_status,
+                        seconds=time.monotonic() - item_started, index=item_number,
+                        total=total, model_id=ocr_model_id,
+                        model_revision=ocr_model_revision, profile_key=revision,
+                        provider=getattr(engine, "provider", ""), error_code=item_error,
+                    )
+                    if item_error == "ocr_gpu_memory_exhausted":
+                        consecutive_gpu_failures += 1
+                    else:
+                        consecutive_gpu_failures = 0
+                    if consecutive_gpu_failures >= MAX_CONSECUTIVE_GPU_MEMORY_FAILURES:
+                        print(
+                            "Text scan halted after consecutive CUDA allocation failures; "
+                            "completed OCR results are saved",
+                            file=sys.stderr, flush=True,
+                        )
+                        output.close(publish=True)
+                        return 2
+                    if pace_ms > 0:
+                        time.sleep(pace_ms / 1000.0)
+        output.close(publish=True)
+        print(f"Text scan complete: succeeded={succeeded}; failed={failed}; output={output_root}")
         return 2 if failed else 0
     finally:
+        output.close(publish=False)
         connection.close()
-
-
-def command_analyze(arguments: argparse.Namespace) -> int:
-    with exclusive_process_lock(Path(arguments.lock_file)):
-        return command_analyze_unlocked(arguments)
 
 
 def build_parser() -> argparse.ArgumentParser:
     parser = argparse.ArgumentParser(description="Image-only PP-OCRv6 privacy and adult text scanner")
-    parser.add_argument("--database", default="~/.local/share/image-library/catalog.sqlite3")
+    parser.add_argument("--database")
+    parser.add_argument("--worker-run", type=Path)
     parser.add_argument("--detection-model-dir", required=True)
     parser.add_argument("--recognition-model-dir", required=True)
     parser.add_argument("--rules", required=True)
     parser.add_argument("--output-root", required=True)
     parser.add_argument("--sidecar-root", required=True)
-    parser.add_argument("--lock-file", default="~/.local/share/image-library/locks/text-scan.lock")
     parser.add_argument("--max-side", type=int, default=DEFAULT_MAX_SIDE)
     parser.add_argument("--gpu-memory-limit-mib", type=int, default=DEFAULT_GPU_MEMORY_LIMIT_MIB)
     parser.add_argument("--orientation-mode", choices=("auto", "four_way"), default="auto")
@@ -1324,7 +1351,7 @@ def build_parser() -> argparse.ArgumentParser:
     analyze.add_argument("--ocr-selection", choices=("all", "suspect"), default="all")
     analyze.add_argument("--scope", choices=("active", "archived", "all"), default="active")
     analyze.add_argument("--classification", choices=catalog.CLASSIFICATION_SCOPES, default="uncategorized")
-    analyze.set_defaults(handler=command_analyze)
+    analyze.set_defaults(handler=command_analyze_unlocked)
     return parser
 
 
@@ -1332,6 +1359,8 @@ def main() -> int:
     catalog.enable_line_buffered_stdio()
     parser = build_parser()
     arguments = parser.parse_args()
+    if arguments.command == "analyze" and (arguments.database is None or arguments.worker_run is None):
+        parser.error("analyze requires --database and --worker-run")
     if getattr(arguments, "limit", 0) < 0:
         parser.error("--limit must be nonnegative")
     if getattr(arguments, "album", "") and getattr(arguments, "input_path", ""):

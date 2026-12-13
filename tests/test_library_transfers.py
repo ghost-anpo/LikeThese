@@ -15,13 +15,9 @@ from unittest.mock import patch
 ROOT = Path(__file__).resolve().parents[1]
 sys.path.insert(0, str(ROOT / "wsl"))
 
-import apple_metadata_importer
 import asset_purge
 import catalog
 import clipstral_index
-import color_spectrum
-import face_scanner
-import input_provenance
 from library_transfers import CARRY_TABLES, SKIP_TABLES, LibraryTransfers
 from review_server import ReviewApplication
 import semantic_index
@@ -45,7 +41,7 @@ class Sandbox:
             "sourceIdentity": "main", "taxonomyPath": str(ROOT / "config/taxonomy.json"),
             "runtimeRoot": str(directory / "runtime"), "previewRoot": str(directory / "preview"),
             "trashRoot": str(directory / "trash"), "ocrIndexPath": str(directory / "ocr.sqlite3"),
-            "hqCacheRoot": str(directory / "hq"), "windowsEntry": "unused.ps1",
+            "hqCacheRoot": str(directory / "hq"), "windowsEntry": "unused.ps1", "wslHome": "/home/test",
         })
         self.store = self.app.store
         self.engine = self.app.transfers
@@ -97,7 +93,8 @@ class LibraryTransferTests(unittest.TestCase):
     def setUp(self):
         self.tmp = tempfile.TemporaryDirectory(prefix="library-transfer-test-")
         self.addCleanup(self.tmp.cleanup)
-        self.root = Path(self.tmp.name)
+        # Resolve only the fixture root. On macOS /var itself is a symlink.
+        self.root = Path(self.tmp.name).resolve()
 
     def sandbox(self, name, source, target=()):
         root = self.root / name
@@ -150,6 +147,17 @@ class LibraryTransferTests(unittest.TestCase):
                 else:
                     self.assertEqual(moved["states"], {"done": 2})
                     self.assertEqual((box.target / f"x-{sha[:8]}.png").read_bytes(), b"b")
+
+    def test_undo_preserves_target_when_restored_source_is_gone(self):
+        box = self.sandbox("restore-again", [("one.png", b"one")], [])
+        batch = box.plan("one.png")
+        box.engine.run(batch["id"], box.from_id)
+        entry, = box.rows("SELECT id FROM trash_items WHERE source_id=?", (box.from_id,))
+        box.app.trash.change(box.from_id, [entry[0]], "restoring")
+        (box.source / "one.png").rename(box.source / "elsewhere.png")
+        with self.assertRaises(ValueError):
+            box.engine.revert(batch["id"], box.from_id)
+        self.assertEqual((box.target / "one.png").read_bytes(), b"one")
 
     def test_one_or_entire_batch_undo_with_original_or_empty_trash(self):
         box = self.sandbox("undo", [("one.png", b"one"), ("a/two.png", b"two"), ("b/two.png", b"two")],
@@ -291,11 +299,6 @@ class LibraryTransferTests(unittest.TestCase):
     def test_table_partition(self):
         box = self.sandbox("schema", [])
         with closing(box.store.connect()) as db, db:
-            face_scanner.ensure_face_tables(db)
-            db.execute(color_spectrum.SCHEMA)
-            db.execute(apple_metadata_importer.SCHEMA)
-            db.execute(input_provenance.SCHEMA)
-            db.execute("CREATE TABLE asset_purge_ocr_pending(index_path TEXT, source_id INTEGER, sha256 TEXT)")
             tables = {row[0] for row in db.execute("SELECT name FROM sqlite_schema WHERE type='table'")
                       if {"source_id", "sha256"} <= {c[1] for c in db.execute(f"PRAGMA table_info({row[0]})")}}
         self.assertEqual(tables - (CARRY_TABLES | SKIP_TABLES), set())

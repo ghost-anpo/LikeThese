@@ -11,7 +11,10 @@ import sys
 import tempfile
 import time
 from pathlib import Path
+from rendered_pixels import visible_pixels
 from typing import Any
+
+from platform_compat import fast_temp_dir, torch_device, torch_inference_dtype, worker_model_root
 
 try:
     import catalog
@@ -20,6 +23,7 @@ try:
     import timing_events
     from batch_prefetch import prefetch_batches
     from library_scope import worker_connection
+    from worker_handoff import ResultBatches
     from video_frames import BLUE_EYE_FRAMES, VIDEO_EXTENSIONS, extract_video_frames
     from photo_safety_scanner import (
         PREPROCESSING_VERSION,
@@ -34,6 +38,7 @@ except ImportError:  # pragma: no cover
     from . import catalog, heif_decode, hq_cache, timing_events
     from .batch_prefetch import prefetch_batches
     from .library_scope import worker_connection
+    from .worker_handoff import ResultBatches
     from .video_frames import BLUE_EYE_FRAMES, VIDEO_EXTENSIONS, extract_video_frames
     from .photo_safety_scanner import (
         PREPROCESSING_VERSION,
@@ -56,15 +61,18 @@ except Exception:
 
 def fast_open_rgb(path: Path):
     """Decode image in-memory first (including HEIC via pillow-heif) to avoid slow heif-convert subprocesses."""
-    from PIL import Image, ImageOps
+    from PIL import Image
     try:
         with Image.open(path) as img:
-            return ImageOps.exif_transpose(img).convert("RGB")
+            return visible_pixels(img)
+    except Image.DecompressionBombError:
+        raise
     except Exception:
         return open_rgb(path)
 
 MODEL_ID = "pp1618/Blue-Eye"
 MODEL_REVISION = "main"
+INSTALL_REVISION = "49ce39641247eb2859a9ad1e472988bd4f67c8e3"
 ANALYSIS_KIND = "nsfw_blue_eye_classifier"
 LABELS = ("safe", "suggestive", "explicit")
 LABEL_TEXT = {"safe": "常规", "suggestive": "偏敏感", "explicit": "高敏感"}
@@ -111,7 +119,7 @@ def select_candidates(
     elif arguments.include_videos:
         media_filter = f"({media_filter} OR {VIDEO_ASSET_SQL})"
     return select_safety_candidates(
-        connection, source_id, arguments, MODEL_ID, MODEL_REVISION, media_filter=media_filter,
+        connection, source_id, arguments, ANALYSIS_KIND, MODEL_ID, MODEL_REVISION, media_filter=media_filter,
     )
 
 
@@ -145,7 +153,7 @@ def save_result(
           status, analyzed_at, error, analysis_kind, result_schema_version, rating,
           result_json, artifact_versions_json
         ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
-        ON CONFLICT(source_id, sha256, model_id, model_revision, preprocessing_version)
+        ON CONFLICT(source_id, sha256, analysis_kind, model_id, model_revision, preprocessing_version)
         DO UPDATE SET provider = excluded.provider, status = excluded.status,
           analyzed_at = excluded.analyzed_at, error = excluded.error,
           analysis_kind = excluded.analysis_kind, result_schema_version = excluded.result_schema_version,
@@ -178,11 +186,10 @@ def _load_modeling_module(snapshot: Path):
 def _open_source_rgb(path: Path) -> Any:
     """Decode HEIC/HEIF directly in a worker; leave source bytes untouched."""
     if path.suffix.casefold() in {".heic", ".heif"}:
-        ram_root = Path("/dev/shm")
         try:
             with tempfile.TemporaryDirectory(
                 prefix="image-library-blue-eye-heif-",
-                dir=ram_root if ram_root.is_dir() else None,
+                dir=fast_temp_dir(),
             ) as directory:
                 decoded_path = Path(directory) / "frame.png"
                 if heif_decode.decode_heif(path, decoded_path):
@@ -201,44 +208,50 @@ class BlueEyeEngine:
         import torch
         from huggingface_hub import snapshot_download
 
-        if not torch.cuda.is_available():
-            raise RuntimeError("无法使用显卡运行 Blue-Eye")
-        total_mib = torch.cuda.get_device_properties(0).total_memory / (1024 * 1024)
-        torch.cuda.set_per_process_memory_fraction(min(0.9, gpu_memory_limit_mib / total_mib), 0)
-        snapshot = Path(snapshot_download(
-            MODEL_ID,
-            revision=MODEL_REVISION,
-            allow_patterns=["config.json", "model.safetensors", "modeling.py"],
-        ))
+        self.device = torch_device(torch)
+        self.dtype = torch_inference_dtype(torch, self.device)
+        if self.device == "cuda":
+            total_mib = torch.cuda.get_device_properties(0).total_memory / (1024 * 1024)
+            torch.cuda.set_per_process_memory_fraction(min(0.9, gpu_memory_limit_mib / total_mib), 0)
+        snapshot = worker_model_root() / "blue-eye" / INSTALL_REVISION
+        if not snapshot.is_dir():
+            snapshot = Path(snapshot_download(
+                MODEL_ID,
+                revision=MODEL_REVISION,
+                allow_patterns=["config.json", "model.safetensors", "modeling.py"],
+            ))
         modeling = _load_modeling_module(snapshot)
         self.torch = torch
         self.np = np
         self.preprocess_uint8 = modeling.preprocess_uint8
         self.normalize = modeling.normalize
-        self.model = modeling.BlueEyeClassifier.from_pretrained(str(snapshot), device="cuda")
+        self.model = modeling.BlueEyeClassifier.from_pretrained(str(snapshot), device=self.device)
         self.labels = [str(label).lower() for label in self.model.labels]
         if tuple(self.labels) != LABELS:
             raise RuntimeError("Blue-Eye 返回了无法识别的复核类别")
         self.model_revision = snapshot.name if len(snapshot.name) == 40 else MODEL_REVISION
-        self.provider = "PyTorch-CUDA-BF16"
+        precision = {torch.bfloat16: "BF16", torch.float16: "FP16", torch.float32: "FP32"}
+        self.provider = f"PyTorch-{self.device.upper()}-{precision[self.dtype]}"
 
     def preprocess(self, image: Any) -> Any:
         return self.preprocess_uint8(image, self.model.config)
 
     def analyze_batch(self, arrays: list[Any]) -> list[dict[str, Any]]:
-        batch = self.torch.from_numpy(self.np.stack(arrays)).cuda(non_blocking=True)
+        batch = self.torch.from_numpy(self.np.stack(arrays)).to(self.device, non_blocking=True)
         pixels = self.normalize(batch, self.model.config)
         with self.torch.inference_mode():
             probabilities = self.model.predict_proba(
-                pixels, autocast_dtype=self.torch.bfloat16,
+                pixels, autocast_dtype=self.dtype if self.device != "cpu" else None,
             ).cpu().tolist()
         return [build_payload(row, self.labels) for row in probabilities]
 
 
 def command_analyze(arguments: argparse.Namespace) -> int:
-    connection, database_path = catalog.connect_database(arguments.database)
+    database_path = arguments.database
+    connection = worker_connection(database_path, readonly=True)
     decoder = worker_connection(database_path, readonly=True, check_same_thread=False)
     decoder.row_factory = sqlite3.Row
+    output = ResultBatches(connection, arguments.worker_run, ("specialized_analysis",))
     try:
         source = source_record(connection, arguments.source_identity)
         source_id = int(source["id"])
@@ -322,28 +335,39 @@ def command_analyze(arguments: argparse.Namespace) -> int:
             }
             for offset, row in enumerate(chunk, 1):
                 sha256 = str(row["sha256"])
+                if errors.get(sha256, "").startswith(timing_events.IMAGE_TOO_LARGE + ":"):
+                    timing_events.skip_large_image(sha256)
+                    del errors[sha256]
+                    continue
                 result = result_by_sha.get(sha256)
-                if result is not None:
-                    save_result(
-                        connection, source_id, sha256, result=result, error=None,
-                        provider=engine.provider, model_revision=MODEL_REVISION, commit=False,
-                    )
-                    succeeded += 1
-                else:
-                    save_result(
-                        connection, source_id, sha256, result=None,
-                        error=errors.get(sha256, "未能完成复核"), provider=engine.provider,
-                        model_revision=MODEL_REVISION, commit=False,
-                        keep_success=sha256 in video_shas,
-                    )
-                    failed += 1
+                with output.writing():
+                    if result is not None:
+                        save_result(
+                            output.db, source_id, sha256, result=result, error=None,
+                            provider=engine.provider, model_revision=MODEL_REVISION, commit=False,
+                        )
+                        succeeded += 1
+                    else:
+                        prior_success = sha256 in video_shas and connection.execute(
+                            """SELECT 1 FROM specialized_analysis
+                               WHERE source_id=? AND sha256=? AND analysis_kind=? AND model_id=? AND model_revision=?
+                                 AND preprocessing_version=? AND status='succeeded'""",
+                            (source_id, sha256, ANALYSIS_KIND, MODEL_ID, MODEL_REVISION, PREPROCESSING_VERSION),
+                        ).fetchone()
+                        if not prior_success:
+                            save_result(
+                                output.db, source_id, sha256, result=None,
+                                error=errors.get(sha256, "未能完成复核"), provider=engine.provider,
+                                model_revision=MODEL_REVISION, commit=False,
+                            )
+                        failed += 1
                 if start + offset <= 5 or start + offset == total or (start + offset) % 50 == 0:
                     summary = (
                         f"{LABEL_TEXT[result['label']]}，敏感合计 {result['nsfwScore']:.1%}"
                         if result else f"复核失败：{errors.get(sha256, '未能完成复核')}"
                     )
                     print(f"[{start + offset}/{total}] {sha256[:12]} {summary}", flush=True)
-            connection.commit()
+            output.close(publish=True)
             elapsed = (time.monotonic() - batch_started) / max(1, len(chunk))
             if result_by_sha:
                 timing_events.item(
@@ -367,13 +391,15 @@ def command_analyze(arguments: argparse.Namespace) -> int:
         print("Blue-Eye 复核已停止，已完成的结果已保存。", file=sys.stderr)
         return 130
     finally:
+        output.close(publish=False)
         decoder.close()
         connection.close()
 
 
 def build_parser() -> argparse.ArgumentParser:
     parser = argparse.ArgumentParser(description="Blue-Eye 图片和视频安全复核")
-    parser.add_argument("--database", default="~/.local/share/image-library/catalog.sqlite3")
+    parser.add_argument("--database", required=True)
+    parser.add_argument("--worker-run", required=True, type=Path)
     parser.add_argument("--gpu-memory-limit-mib", type=int, default=12288)
     parser.add_argument("--performance-tier", choices=tuple(TIER_SETTINGS), default="balanced")
     parser.add_argument("--source-identity", required=True)

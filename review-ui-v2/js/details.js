@@ -20,12 +20,8 @@ const ocrTerms = {
   password: '密码', verification_code: '验证码', personal_name: '人名', contact: '联系方式',
   adult: '成人用语', financial: '金融信息', order_number: '订单号码', qr_code: '二维码'
 };
-const safeExif = new Set(['Make', 'Model', 'LensModel', 'Orientation', 'DateTime', 'DateTimeOriginal',
-  'DateTimeDigitized', 'FNumber', 'ExposureTime', 'ISOSpeedRatings', 'PhotographicSensitivity',
-  'FocalLength', 'FocalLengthIn35mmFilm', 'ExposureBiasValue', 'WhiteBalance', 'Flash',
-  'MeteringMode', 'ExposureProgram', 'ColorSpace', 'ExifImageWidth', 'ExifImageHeight']);
 const rescanTasks = [
-  ['classify-one', '重新判断分类'], ['wd-tagger-one', '重新打 WD 标签'],
+  ['wd-tagger-one', '重新打 WD 标签'],
   ['text-scan-one', '四个方向重新识别文字']
 ];
 const post = (path, body) => api(path, { method: 'POST', body });
@@ -51,25 +47,26 @@ function section(title, id, defaultOpen = true) {
 }
 
 function readExif(sha) {
-  if (!exifRequests.has(sha)) {
+  const key = sha + (prefs.shield ? ":shield" : ":full");
+  if (!exifRequests.has(key)) {
     if (exifRequests.size >= 16) exifRequests.delete(exifRequests.keys().next().value);
-    const request = api(url('/api/items/' + sha + '/exif', { capture: 1, includeGps: 1 }))
+    const request = api(url('/api/items/' + sha + '/exif', { capture: 1, ...(prefs.shield ? { shield: 1 } : { includeGps: 1 }) }))
       .then(({ tags }) => tags || {})
       .catch((error) => {
-        if (exifRequests.get(sha) === request) exifRequests.delete(sha);
+        if (exifRequests.get(key) === request) exifRequests.delete(key);
         throw error;
       });
-    exifRequests.set(sha, request);
+    exifRequests.set(key, request);
   }
-  return exifRequests.get(sha);
+  return exifRequests.get(key);
 }
 
 function fields(entries) {
   const list = node('dl', 'detail-fields');
   for (const [label, value, className = ''] of entries) {
     if (value == null || value === '') continue;
+    if (prefs.shield && (className === 'location-name' || className === 'private-metadata')) continue;
     const description = node('dd', className, value);
-    if (className === 'location-name' && prefs.shield) description.setAttribute('aria-hidden', 'true');
     list.append(node('dt', '', label), description);
   }
   return list;
@@ -242,7 +239,7 @@ function advanced(item, callbacks, concealed) {
   if (concealed) return { panel };
   panel.append(...Object.entries(maintenanceLabels).map(([key, label]) =>
     action(label, () => maintainAssets(key, [item.sha256]))));
-  const rescan = section('重新分析这张');
+  const rescan = section('重新识别这张');
   const tools = node('div', 'viewer-actions');
   for (const [name, label] of rescanTasks) {
     if (!paths.length) continue;
@@ -252,7 +249,7 @@ function advanced(item, callbacks, concealed) {
         const parameters = { path: paths[0], sha256: item.sha256, force: true, modelKey: callbacks.modelKey() };
         if (name === 'text-scan-one') parameters.orientationMode = 'four_way';
         await post('/api/jobs', { name, parameters });
-        toast('已开始重新分析');
+        toast('已开始重新识别');
       } finally { control.disabled = false; }
     });
     tools.append(control);
@@ -300,7 +297,11 @@ function similarSection(item, state, callbacks) {
       thumb.src = thumbnail(candidate.sha256);
       thumb.alt = '';
       thumb.classList.toggle('sensitive-thumb', masked);
-      preview.append(thumb, node('span', '', masked ? '已遮挡的图片' : fileName(candidate)));
+      const score = Number.isFinite(candidate.semanticScore)
+        ? '相似度 ' + (100 * candidate.semanticScore).toFixed(1) + '% · ' : '';
+      const caption = masked ? '已遮挡的图片' : score + fileName(candidate);
+      preview.title = caption;
+      preview.append(thumb, node('span', '', caption));
       grid.append(preview);
     }
     panel.append(grid);
@@ -350,19 +351,9 @@ export function renderDetails(sidebar, item, { related, metadataReady, revealed 
   const capture = section('拍摄与设备详情', 'capture');
   const captureFields = node('div', 'detail-capture-fields');
   capture.append(captureFields);
-  const analyses = section('画面分析与标签', 'analysis');
+  const analyses = section('画面识别与标签', 'analysis');
   analyses.append(safetySummary(item, protectedMetadata), qualitySummary(item),
     ocrSummary(item, callbacks, !protectedMetadata || revealed));
-  const florence = item.toolDetails?.find(({ id }) => id === 'florence-tagger');
-  if (!protectedMetadata && florence?.tags?.length) {
-    const objects = section('Florence-2 物体与场景');
-    const tags = node('div', 'detail-tags');
-    for (const { en, zh } of florence.tags) {
-      tags.append(node('span', 'work-tag', zh ? zh + ' · ' + en : en));
-    }
-    objects.append(tags);
-    analyses.append(objects);
-  }
   if (!protectedMetadata && item.toolDetails?.some((tool) => tool.input_provenance)) {
     const diagnostics = section('技术信息');
     const tierNames = { original: '原图', hq_cache: '高清缓存', thumbnail: '缩略图' };
@@ -391,13 +382,14 @@ export function renderDetails(sidebar, item, { related, metadataReady, revealed 
     if (status) captureFields.append(quiet(status));
   };
   renderCapture(photographyDetails(item), '正在读取 EXIF…');
-  const connected = () => capture.isConnected && callbacks.isCurrent(item.sha256);
+  const shield = prefs.shield;
+  const connected = () => shield === prefs.shield && capture.isConnected && callbacks.isCurrent(item.sha256);
   readExif(item.sha256).then((tags) => {
     if (!connected()) return;
     const photo = photographyDetails(item, tags);
     renderOverview(photo);
     renderCapture(photo, photo.fields.some(([, value]) => value) ? '' : '没有拍摄信息');
-    const visible = Object.entries(tags).filter(([key]) => !prefs.shield || safeExif.has(key));
+    const visible = Object.entries(tags);
     rawFields.replaceWith(visible.length ? fields(visible) : quiet('没有可显示的原始 EXIF'));
   }).catch(() => {
     if (!connected()) return;

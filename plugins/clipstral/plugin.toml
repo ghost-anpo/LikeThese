@@ -1,0 +1,70 @@
+id = "clipstral"
+name = "CLIPstral"
+version = "1"
+description = "按画面内容找图片和视频"
+capability = "image_embedding"
+recommended = true
+
+[model]
+repo = "mistralai/Mistral-Multimodal-Embed-1B"
+revision = ""
+license = "apache-2.0"
+license_url = ""
+gated = false
+download_mb = 0
+vram_mb = 0
+
+[runtime]
+venv = "blue-eye"
+gpu = true
+
+[install]
+python = ">=3.11"
+requirements.linux = [
+    "torch==2.9.0",
+    "torchvision==0.24.0",
+    "transformers==5.26.0",
+    "huggingface-hub==2.6.0",
+    "safetensors==0.8.0",
+    "numpy==2.2.6",
+    "pillow==13.0.0",
+    "pillow-heif==1.9.0",
+    "opencv-python-headless==5.1.0.95",
+]
+requirements.macos = [
+    "torch==2.9.0",
+    "torchvision==0.24.0",
+    "transformers==5.26.0",
+    "huggingface-hub==2.6.0",
+    "safetensors==0.8.0",
+    "numpy==2.2.6",
+    "pillow==13.0.0",
+    "pillow-heif==1.9.0",
+    "opencv-python-headless==5.1.0.95",
+]
+
+[[install.models]]
+repo = "mistralai/Mistral-Multimodal-Embed-1B"
+revision = "bfdaf7bd6fd65a1c3c5cbb3cecf884ce153751ff"
+files = [
+    "config.json",
+    "model.safetensors",
+    "tokenizer.json",
+    "tokenizer_config.json",
+    "special_tokens_map.json",
+    "preprocessor_config.json",
+    "processor_config.json",
+    "configuration_mistral_contrastive.py",
+    "modeling_mistral_contrastive.py",
+    "image_processing_mistral_contrastive.py",
+    "image_transforms.py",
+    "processing_mistral_contrastive.py",
+]
+local_dir = "models/clipstral"
+
+[tasks]
+ids = ["clipstral-index"]
+
+[results]
+analysis_kind = "clipstral_index"
+model_id = "mistralai/Mistral-Multimodal-Embed-1B"

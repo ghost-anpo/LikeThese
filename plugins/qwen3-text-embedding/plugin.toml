@@ -1,0 +1,44 @@
+id = "qwen3-text-embedding"
+name = "Qwen3 Text Embedding"
+version = "1"
+description = "按文字的意思找图"
+capability = "text_embedding"
+recommended = true
+
+[model]
+repo = "Qwen/Qwen3-Embedding-0.6B"
+revision = ""
+license = "apache-2.0"
+license_url = ""
+gated = false
+download_mb = 0
+vram_mb = 0
+
+[runtime]
+venv = "text-embedding"
+gpu = true
+
+[install]
+python = ">=3.11"
+requirements.linux = ["torch==2.9.0", "transformers==4.53.1", "huggingface-hub==0.34.4"]
+requirements.macos = ["torch==2.9.0", "transformers==4.53.1", "huggingface-hub==0.34.4"]
+
+[[install.models]]
+repo = "Qwen/Qwen3-Embedding-0.6B"
+revision = "97b0c614be4d77ee51c0cef4e5f07c00f9eb65b3"
+files = [
+    "config.json",
+    "model.safetensors",
+    "tokenizer.json",
+    "tokenizer_config.json",
+    "merges.txt",
+    "vocab.json",
+]
+local_dir = "models/qwen3-text-embedding"
+
+[tasks]
+ids = ["ocr-semantic-index"]
+
+[results]
+analysis_kind = "ocr_semantic_index"
+model_id = "Qwen/Qwen3-Embedding-0.6B"

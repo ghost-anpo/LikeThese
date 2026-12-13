@@ -18,6 +18,10 @@ from datetime import datetime, timezone
 from pathlib import Path
 from typing import Any
 
+from platform_compat import fast_temp_dir
+
+from PIL import Image
+
 try:
     import catalog, timing_events
 except ImportError:  # pragma: no cover
@@ -245,9 +249,8 @@ def extract_metadata(path: Path) -> dict[str, Any]:
                 return extract_image_metadata(image)
         except (ImportError, OSError, ValueError, RuntimeError, SyntaxError):
             pass
-    ram_root = Path("/dev/shm")
     temporary = tempfile.TemporaryDirectory(
-        prefix="image-library-metadata-", dir=ram_root if ram_root.is_dir() else None
+        prefix="image-library-metadata-", dir=fast_temp_dir()
     )
     try:
         target, decoded = decode_target(path, Path(temporary.name))
@@ -451,6 +454,8 @@ def command_analyze(arguments: argparse.Namespace) -> int:
                 else:
                     values = extract_metadata(path)
                 return sha256, "ok", values, None
+            except Image.DecompressionBombError:
+                return sha256, "skipped", None, timing_events.IMAGE_TOO_LARGE
             except Exception as error:
                 return sha256, "error", None, f"{type(error).__name__}:{str(error)[:900]}"
 
@@ -459,12 +464,18 @@ def command_analyze(arguments: argparse.Namespace) -> int:
         with ThreadPoolExecutor(max_workers=workers) as pool:
             for index, (sha256, status, values, err) in enumerate(pool.map(worker, resolved_jobs), start=1):
                 commit = index % commit_every == 0 or index == total
-                save_metadata(connection, source_id, sha256, status, values, err, commit=commit)
+                if status == "skipped":
+                    timing_events.skip_large_image(sha256, counted_by_progress=True)
+                    unsupported += 1
+                    if commit:
+                        connection.commit()
+                else:
+                    save_metadata(connection, source_id, sha256, status, values, err, commit=commit)
                 if status == "ok":
                     succeeded += 1
                 elif status == "unsupported":
                     unsupported += 1
-                else:
+                elif status != "skipped":
                     failed += 1
                     print(f"[{index}/{total}] {sha256[:12]} ERROR {err}", file=sys.stderr)
                     timing_events.emit(type="sample", sha256=sha256, status="failed", errorCode="metadata_read_failed")

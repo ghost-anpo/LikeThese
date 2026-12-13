@@ -1,0 +1,58 @@
+id = "marqo"
+name = "Marqo"
+version = "1"
+description = "按整张图的分数做安全分级"
+capability = "rating"
+recommended = false
+
+[model]
+repo = "Marqo/nsfw-image-detection-384"
+revision = "0c26ec22111b83f106d72a55f611ec35962bcb65"
+license = "apache-2.0"
+license_url = ""
+gated = false
+download_mb = 0
+vram_mb = 0
+
+[runtime]
+venv = "photo-safety"
+gpu = true
+
+[install]
+python = ">=3.11"
+requirements.linux = [
+    "torch==2.9.0",
+    "torchvision==0.24.0",
+    "timm==1.0.24",
+    "safetensors==0.5.3",
+    "huggingface-hub==1.26.0",
+    "numpy==2.2.6",
+    "pillow==11.2.1",
+]
+requirements.macos = [
+    "torch==2.9.0",
+    "torchvision==0.24.0",
+    "timm==1.0.24",
+    "safetensors==0.5.3",
+    "huggingface-hub==1.26.0",
+    "numpy==2.2.6",
+    "pillow==11.2.1",
+]
+
+[[install.models]]
+repo = "Marqo/nsfw-image-detection-384"
+revision = "0c26ec22111b83f106d72a55f611ec35962bcb65"
+files = ["config.json", "model.safetensors"]
+local_dir = "models/marqo-nsfw-image-detection-384/0c26ec22111b83f106d72a55f611ec35962bcb65"
+
+[tasks]
+ids = ["marqo-nsfw", "marqo-one"]
+
+[results]
+analysis_kind = "nsfw_image_classifier"
+model_id = "Marqo/nsfw-image-detection-384"
+
+[rating]
+score_field = "nsfwScore"
+score_mild = 0.50
+score_private = 0.75

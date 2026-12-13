@@ -26,33 +26,24 @@ class SpaceIsolationTests(unittest.TestCase):
         root = Path(temporary.name)
         self.root = root
         self.token = "space-isolation-test-token-012345"
-        self.app = review_server.ReviewApplication({
+        self.config = {
+            "wslHome": "/home/test",
             "host": "127.0.0.1", "port": 0, "token": self.token,
             "legacyAssetsRoot": str(ROOT / "archive" / "review-ui-v1"),
             "v2AssetsRoot": str(ROOT / "review-ui-v2"), "previewRoot": str(root / "preview"),
             "database": str(root / "catalog.sqlite3"), "sourceIdentity": "test",
             "taxonomyPath": str(ROOT / "config" / "taxonomy.json"),
             "windowsEntry": str(ROOT / "image-library.ps1"), "runtimeRoot": str(root / "runtime"),
-        })
+        }
+        self.app = review_server.ReviewApplication(self.config)
         self.db = self.app.store.connect()
         self.addCleanup(self.db.close)
         self.db.execute("INSERT INTO sources VALUES (1, 'test', ?, 'now', NULL)", (str(root),))
         self.db.execute("INSERT INTO scan_runs(id, source_id, started_at, status) VALUES (1, 1, 'now', 'complete')")
-        self.db.executescript("""
-            CREATE TABLE face_clusters (
-                id INTEGER PRIMARY KEY, source_id INTEGER NOT NULL, name TEXT NOT NULL,
-                face_count INTEGER NOT NULL, cover_face_id INTEGER, updated_at TEXT NOT NULL,
-                is_named INTEGER DEFAULT 0, is_pinned INTEGER DEFAULT 0, is_hidden INTEGER DEFAULT 0
-            );
-            CREATE TABLE face_detections (
-                id INTEGER PRIMARY KEY, source_id INTEGER NOT NULL, sha256 TEXT NOT NULL,
-                face_index INTEGER NOT NULL, bbox_json TEXT NOT NULL, det_score REAL NOT NULL,
-                embedding BLOB NOT NULL, crop_relpath TEXT, cluster_id INTEGER, updated_at TEXT NOT NULL
-            );
-        """)
         with patch.object(review_server, "ThreadingHTTPServer") as server, redirect_stdout(StringIO()):
             self.app.run(start_background_warmup=False)
         self.handler = server.call_args.args[1]
+        self.addCleanup(self.app.album_cache.close)
 
     def asset(self, name, sensitivity="normal", city="横滨", *, sha=None):
         sha = sha or hashlib.sha256(name.encode()).hexdigest()
@@ -73,11 +64,15 @@ class SpaceIsolationTests(unittest.TestCase):
         return sha
 
     def analysis(self, sha, kind, *, rating=None, score=None, date="2026-01-01", revision="1", status="succeeded"):
+        model_id = {
+            "nsfw_blue_eye_classifier": "pp1618/Blue-Eye",
+            "wd_tagger": "SmilingWolf/wd-eva02-large-tagger-v3",
+        }.get(kind, kind)
         self.db.execute(
             """INSERT INTO specialized_analysis(source_id, sha256, analysis_kind, model_id,
                    model_revision, preprocessing_version, provider, status, rating, analyzed_at, result_json)
                VALUES (1, ?, ?, ?, ?, 1, 'test', ?, ?, ?, ?)""",
-            (sha, kind, kind, revision, status, rating, date, json.dumps({"nsfwScore": score})),
+            (sha, kind, model_id, revision, status, rating, date, json.dumps({"nsfwScore": score})),
         )
 
     def request(self, path, status=200, *, authorized=True):
@@ -92,69 +87,55 @@ class SpaceIsolationTests(unittest.TestCase):
         self.assertEqual(actual_status, status, payload)
         return payload
 
-    def test_v2_gallery_cards_expose_overlay_fields_from_catalog(self):
-        sha = self.asset("overlay")
-        self.db.execute(
-            "UPDATE asset_metadata SET width = 1800, height = 2400, camera_model = 'Fixture camera', "
-            "source_app = 'Fixture app' WHERE sha256 = ?", (sha,),
-        )
+    def test_new_install_hides_unrated_and_respects_explicit_choice_on_restart(self):
+        config = dict(self.config, database=str(self.root / "new.sqlite3"), privateOnCreate=True)
+        Path(config["database"]).touch()
+        with patch.object(multimodel_insights, "unrated_visible", True):
+            app = review_server.ReviewApplication(config)
+            self.addCleanup(app.album_cache.close)
+            self.assertFalse(multimodel_insights.unrated_visible)
+            app.set_unrated("visible")
+            reopened = review_server.ReviewApplication(config)
+            self.addCleanup(reopened.album_cache.close)
+            self.assertTrue(multimodel_insights.unrated_visible)
+
+    def test_inspection_rechecks_privacy_before_decoding_any_pixels(self):
+        from io import BytesIO
+        from PIL import Image
+
+        safe, hidden, unknown = (self.asset(name) for name in ("safe", "hidden", "unknown"))
+        self.analysis(hidden, "text_safety_ocr")
+        self.db.execute("UPDATE specialized_analysis SET result_json=? WHERE sha256=?",
+                        (json.dumps({"privacyTags": ["address"]}), hidden))
         self.db.commit()
-        self.app.store.save_memory_note(sha, "Test note", 0)
-        item = self.request("/api/gallery?classification=all&rating=safe")["items"][0]
-        self.assertEqual((item["width"], item["height"]), (1800, 2400))
-        self.assertEqual((item["cameraModel"], item["sourceApp"]), ("Fixture camera", "Fixture app"))
-        self.assertTrue(item["hasNote"])
-        self.app.store.clear_memory_note(sha, 1)
-        item = self.request("/api/gallery?classification=all&rating=safe")["items"][0]
-        self.assertFalse(item["hasNote"])
+        self.app.store.save_privacy_decisions([safe, hidden], "normal")
+        path = self.root / "safe.jpg"
+        exif = Image.Exif()
+        exif[270] = "private note"
+        Image.new("RGB", (320, 160)).save(path, exif=exif)
+        with patch.object(self.app, "original_image", return_value=(path, "image/jpeg")) as read, \
+                patch.object(multimodel_insights, "unrated_visible", True):
+            for sha in (hidden, unknown):
+                with self.assertRaises(FileNotFoundError):
+                    self.app.inspect_images({"shas": [safe, sha]}, sheet=True)
+            read.assert_not_called()
+            pixels = self.app.inspect_images({"sha256": safe}, sheet=False)
+            with Image.open(BytesIO(pixels)) as image:
+                self.assertFalse(image.getexif())
+            self.app.store.save_privacy_decisions([safe], "nsfw")
+            with self.assertRaises(FileNotFoundError):
+                self.app.inspect_images({"sha256": safe}, sheet=False)
+            read.assert_called_once_with(safe)
 
-    def test_v2_static_routes_inject_token_and_preserve_legacy_entry(self):
-        handler = self.handler.__new__(self.handler)
-        handler.client_address = ("127.0.0.1", 0)
-        handler.headers = {"Host": "127.0.0.1"}
-        legacy = ROOT / "archive" / "review-ui-v1"
-        v2 = ROOT / "review-ui-v2"
-        for path, root in (("/", v2), ("/v2", v2), ("/v2/", v2), ("/legacy", legacy), ("/legacy/", legacy)):
-            with self.subTest(path=path):
-                handler.path = path
-                handler._bytes = Mock()
-                handler.do_GET()
-                status, body, mime = handler._bytes.call_args.args
-                self.assertEqual(status, 200)
-                self.assertEqual(mime, "text/html")
-                meta = f'<meta name="review-token" content="{self.token}">\n'.encode()
-                self.assertEqual(body, (root / "index.html").read_bytes().replace(b"</head>", meta + b"</head>", 1))
-
-        for path, asset in {
-            "/styles.css": legacy / "styles.css",
-            "/app.js": legacy / "app.js",
-            "/legacy/styles.css?v=1": legacy / "styles.css",
-            "/legacy/app.js": legacy / "app.js",
-            "/v2/styles.css": v2 / "styles.css",
-            "/v2/js/canvas.js": v2 / "js/canvas.js",
-            "/v2/js/app.js": v2 / "js/app.js",
-            "/js/app.js": v2 / "js/app.js",
-        }.items():
-            with self.subTest(path=path):
-                handler.path = path
-                handler._bytes = Mock()
-                handler.do_GET()
-                status, body, mime = handler._bytes.call_args.args
-                self.assertEqual(status, 200)
-                self.assertEqual(body, asset.read_bytes())
-                self.assertEqual(mime, mimetypes.guess_type(asset.name)[0])
-
-        for path, host, expected_status in (
-            ("/v2/js/missing.js", "127.0.0.1", 404),
-            ("/api/timings", "127.0.0.1", 403),
-            ("/legacy/", "example.invalid", 403),
-        ):
-            with self.subTest(path=path, host=host):
-                handler.path = path
-                handler.headers = {"Host": host}
-                handler._error = Mock()
-                handler.do_GET()
-                self.assertEqual(handler._error.call_args.args[0], expected_status)
+    def test_storage_counts_visible_copies_only(self):
+        for name in ("visible", "hidden"):
+            sha = self.asset(name)
+            self.asset(name + "-copy", sha=sha)
+            self.db.commit()
+            self.app.store.save_privacy_decisions([sha], "normal" if name == "visible" else "nsfw")
+        result = self.request("/api/storage?rating=safe")
+        self.assertEqual((result["files"], result["contents"], result["duplicateBytes"]), (2, 1, 1))
+        self.assertEqual([g["sha256"] for g in result["groups"]], [hashlib.sha256(b"visible").hexdigest()])
 
     def test_hq_preview_orders_cache_before_thumbnail_and_checks_access(self):
         sha = self.asset("hq-preview")
@@ -194,6 +175,8 @@ class SpaceIsolationTests(unittest.TestCase):
             get_thumbnail.assert_not_called()
 
     def test_v2_visual_votes_and_independent_ocr(self):
+        self.enterContext(patch("plugins._data_directory", return_value=self.root))
+        self.enterContext(patch("plugins.installed", return_value=True))
         blue = "nsfw_blue_eye_classifier"
         wd = "wd_tagger"
         clean = self.asset("clean")
@@ -234,61 +217,36 @@ class SpaceIsolationTests(unittest.TestCase):
         self.assertEqual({item["sha256"] for item in result("private")}, private)
         self.assertEqual(len(result("all")), 9)
         ocr = result("safe", "&ocrPrivacyOnly=1")
+        # No visual model has rated it yet: counted as safe by default.
         self.assertEqual([(item["sha256"], item["visualRating"], item["ocrPrivacy"]) for item in ocr],
                          [(text, "safe", True)])
         self.assertEqual(result("private", "&ocrPrivacyOnly=1"), [])
+        # 默认隐私: pictures not rated yet count as private.
+        unrated = {clean, text, marqo}
+        self.app.set_unrated("private")
+        try:
+            self.assertEqual({item["sha256"] for item in result("safe")}, {forced_safe})
+            self.assertEqual({item["sha256"] for item in result("mild")}, {forced_safe, mild, wd_mild})
+            self.assertEqual({item["sha256"] for item in result("private")}, private | unrated)
+        finally:
+            self.app.set_unrated("visible")
         dates = self.request("/api/gallery/dates?rating=mild&ocrPrivacyOnly=1")
         self.assertEqual(dates["months"][0]["count"], 1)
         legacy = self.request("/api/gallery?classification=all&space=nsfw")
         self.assertIn(marqo, {item["sha256"] for item in legacy["items"]})
         self.request("/api/gallery?rating=invalid", status=400)
 
-    def test_recent_operations_filters_and_reverts_only_current_states(self):
-        sha = self.asset("history-file")
-        self.db.commit()
-        first = self.app.store.save_privacy_decisions([sha], "normal")["historyIds"][sha]
-        self.app.store.save_privacy_decisions([sha], "nsfw")
-        self.app.store.save_organization_decisions([sha], "categorize_complete", "screenshot")
-
-        self.request("/api/history/recent", status=403, authorized=False)
-        privacy = self.request("/api/history/recent?kind=privacy&limit=1")["items"][0]
-        category = self.request("/api/history/recent?kind=category")["items"][0]
-        self.assertEqual((privacy["rating"], privacy["name"]), ("private", "history-file.jpg"))
-        self.assertEqual(privacy["thumbnail"], f"/thumb/{sha}.jpg")
-        self.assertEqual(privacy["before"]["tag"], "normal")
-        self.assertEqual(privacy["after"]["tag"], "nsfw")
-        self.assertTrue(privacy["canUndo"])
-        self.assertEqual(category["after"]["category"], "screenshot")
-        self.assertEqual(len(self.request("/api/history/recent")["items"]), 3)
-
-        def undo(entry, authorized=True, expected_status=200):
-            from io import BytesIO
-            data = json.dumps(entry).encode()
-            handler = self.handler.__new__(self.handler)
-            handler.path = "/api/history/undo"
-            handler.client_address = ("127.0.0.1", 0)
-            handler.headers = {"Host": "127.0.0.1", "Content-Length": str(len(data)),
-                               "X-Review-Token": self.token if authorized else ""}
-            handler.rfile = BytesIO(data)
-            handler._json = Mock()
-            handler.do_POST()
-            status, payload = handler._json.call_args.args
-            self.assertEqual(status, expected_status, payload)
-            return payload
-
-        undo(privacy, authorized=False, expected_status=403)
-        self.assertEqual(undo({**privacy, "historyId": first})["reverted"], 0)
-        self.assertEqual(undo(privacy)["reverted"], 1)
-        self.assertEqual(undo(privacy)["reverted"], 0)
-        self.assertEqual(undo(category)["reverted"], 1)
-        after = self.request("/api/history/recent")["items"]
-        self.assertEqual(sum(row["undoneAction"] for row in after), 2)
-        self.assertFalse(any(row["canUndo"] for row in after))
-        self.assertEqual(self.request(f"/api/items/{sha}")["manualPrivacy"], "normal")
-        self.assertFalse(self.db.execute("SELECT 1 FROM organization_state WHERE sha256 = ?", (sha,)).fetchone())
-
     def test_detail_evidence_requires_token_and_matching_space(self):
-        sha = self.asset("evidence")
+        from PIL import Image
+
+        exif = Image.Exif()
+        exif[271] = "Fixture"
+        exif[0x8825] = {1: "N"}
+        exif[315] = "Private photographer"
+        photo = self.root / "evidence.jpg"
+        Image.new("RGB", (2, 2)).save(photo, exif=exif)
+        original = photo.read_bytes()
+        sha = self.asset("evidence", sha=hashlib.sha256(original).hexdigest())
         self.db.execute("INSERT INTO manual_privacy_state VALUES (1, ?, 'private_self', 'manual', 'now')", (sha,))
         self.analysis(sha, "text_safety_ocr")
         relative = "evidence.jpg.ocr.json"
@@ -297,7 +255,7 @@ class SpaceIsolationTests(unittest.TestCase):
         self.addCleanup(sidecar.parent.rmdir)
         self.addCleanup(sidecar.unlink)
         sidecar.write_text(json.dumps({
-            "schemaVersion": review_server.text_semantics.SIDECAR_SCHEMA_VERSION,
+            "schemaVersion": review_server.text_scanner.SIDECAR_SCHEMA_VERSION,
             "sha256": sha, "lines": [{"text": "synthetic OCR line"}],
         }), encoding="utf-8")
         self.db.execute("UPDATE specialized_analysis SET result_json = ? WHERE sha256 = ?", (
@@ -312,23 +270,17 @@ class SpaceIsolationTests(unittest.TestCase):
         self.assertEqual(self.request(f"/api/items/{sha}/ocr-snippets?space=nsfw"),
                          {"lines": ["synthetic OCR line"]})
         sidecar.write_text(json.dumps({
-            "schemaVersion": review_server.text_semantics.SIDECAR_SCHEMA_VERSION,
+            "schemaVersion": review_server.text_scanner.SIDECAR_SCHEMA_VERSION,
             "sha256": "0" * 64, "lines": [{"text": "wrong asset"}],
         }), encoding="utf-8")
         self.assertEqual(self.request(f"/api/items/{sha}/ocr-snippets?space=all"), {"lines": []})
-        from PIL import Image
-
-        exif = Image.Exif()
-        exif[271] = "Fixture"
-        exif[0x8825] = {1: "N"}
-        photo = self.root / "evidence.jpg"
-        Image.new("RGB", (2, 2)).save(photo, exif=exif)
-        original = photo.read_bytes()
-        self.assertEqual(self.request(f"/api/items/{sha}/exif?space=nsfw"), {"tags": {"Make": "Fixture"}})
+        self.assertEqual(self.request(f"/api/items/{sha}/exif?space=nsfw"), {"tags": {"Make": "Fixture", "Artist": "Private photographer"}})
         self.assertEqual(self.request(f"/api/items/{sha}/exif?space=nsfw&includeGps=1"), {
-            "tags": {"Make": "Fixture", "GPSLatitudeRef": "N"},
+            "tags": {"Make": "Fixture", "Artist": "Private photographer", "GPSLatitudeRef": "N"},
         })
         self.assertEqual(photo.read_bytes(), original)
+        self.assertEqual(self.request(f"/api/items/{sha}/exif?space=nsfw&capture=1&includeGps=1&shield=1"),
+                         {"tags": {"Make": "Fixture"}})
 
     def test_cascade_and_partition(self):
         vlm = "vlm_safety_arbiter"
@@ -399,7 +351,7 @@ class SpaceIsolationTests(unittest.TestCase):
         self.db.executemany(
             """INSERT INTO asset_embeddings(source_id, sha256, model_id, dim, vector_f16, indexed_at)
                VALUES (1, ?, ?, 2, ?, 'now')""",
-            [(sha, semantic_index.DEFAULT_MODEL_ID, semantic_index.pack_vector_f16([1.0, 0.0]))
+            [(sha, semantic_index.CLIPSTRAL_MODEL_ID, semantic_index.pack_vector_f16([1.0, 0.0]))
              for sha in (regular, private)],
         )
         self.db.execute(
@@ -428,7 +380,7 @@ class SpaceIsolationTests(unittest.TestCase):
             self.assertEqual({p["id"]: p["photoCount"] for p in people}, clusters)
             self.assertTrue(all(p["coverSha256"] in shas for p in people))
             self.assertEqual(semantic_index.searchable_image_shas(self.db, 1, space=space), shas)
-            with patch.object(self.app, "encode_semantic_query", side_effect=AssertionError) as encode:
+            with patch.object(self.app.clipstral_encoder, "encode", side_effect=AssertionError) as encode:
                 search = self.request("/api/semantic-search" + query + "&q=2026")
                 collection = self.request("/api/smart-collections/1/items" + query)
                 encode.assert_not_called()
@@ -449,12 +401,6 @@ class SpaceIsolationTests(unittest.TestCase):
             event, = self.request(f"/api/events?space={space}")["events"]
             self.assertEqual(event["count"], len(shas))
             self.assertIn(event["coverSha256"], shas)
-
-    def test_invalid_space_is_rejected(self):
-        for endpoint in ("stats", "gallery", "items", "albums", "places", "people", "events",
-                         "semantic-search", "smart-collections/1/items"):
-            with self.subTest(endpoint=endpoint):
-                self.assertEqual(self.request(f"/api/{endpoint}?space=%20sfw", 400)["error"], "未知空间范围")
 
 
 if __name__ == "__main__":

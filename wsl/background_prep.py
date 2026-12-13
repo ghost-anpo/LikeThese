@@ -2,7 +2,7 @@
 
 One thread at the lowest CPU priority (nice 19, inherited by the converters it starts) that works
 in small steps and rests four times as long as the CPU each step used, so it takes about a fifth of
-one core (counting the whole service, decoder threads and video converters included). Steps that
+one core measured by this thread’s CPU time. Steps that
 mostly wait for the disk rest as long as they took, so the disk stays free half the time. It steps aside while a task (scan, OCR, model indexing) is running and stops
 between two steps, within a second or two, when it is switched off.
 
@@ -14,11 +14,11 @@ every ten minutes for new pictures.
 from contextlib import closing
 import os
 from pathlib import Path
-import resource
 import threading
 import time
 
 import overview_tiles
+from platform_compat import lower_thread_priority
 from video_frames import VIDEO_EXTENSIONS
 
 PREFERENCE = "backgroundPrep"
@@ -28,19 +28,11 @@ RESCAN_SECONDS = 600
 DEFAULT_SPACE = "safe"
 
 
-def _cpu_seconds():
-    """CPU used so far by the whole service and the converters it waited for. Decoders run their own
-    threads, so this thread alone would undercount; counting everything also makes the work rest
-    longer while someone is using the service."""
-    own = resource.getrusage(resource.RUSAGE_SELF)
-    children = resource.getrusage(resource.RUSAGE_CHILDREN)
-    return own.ru_utime + own.ru_stime + children.ru_utime + children.ru_stime
-
-
 class BackgroundPrep:
     def __init__(self, app):
         self.app = app
         self.lock = threading.Lock()
+        self.idle_after = 0.0
         self.thread = None
         self.stop_event = threading.Event()
         self.unreadable = set()  # pictures that failed once are not tried again until the service restarts
@@ -93,7 +85,13 @@ class BackgroundPrep:
 
     # ---- pacing
 
+    def yield_to_browsing(self):
+        # Ignore periodic status polling. Resume after a short gap in image requests.
+        self.idle_after = time.monotonic() + 5
+
     def _busy(self):
+        if time.monotonic() < self.idle_after:
+            return True
         with self.app.library_lock:
             return any(manager.process is not None for manager in self.app._task_managers())
 
@@ -104,7 +102,7 @@ class BackgroundPrep:
         if self._busy():
             self._set(state="paused")
             while self._busy():
-                if stop.wait(5):
+                if stop.wait(1):
                     return False
             self._set(state="working")
         return True
@@ -112,7 +110,7 @@ class BackgroundPrep:
     def _steps(self, stop, label, items, work):
         """Run `work` over items in small steps. False once switched off."""
         self._set(step=label, done=0, total=len(items), failed=0)
-        started, started_cpu = time.monotonic(), _cpu_seconds()
+        started, started_cpu = time.monotonic(), time.thread_time()
         for index, item in enumerate(items):
             try:
                 work(item)
@@ -122,11 +120,11 @@ class BackgroundPrep:
                 if isinstance(item, str):
                     self.unreadable.add(item)
             self._set(done=index + 1)
-            took, used = time.monotonic() - started, _cpu_seconds() - started_cpu
+            took, used = time.monotonic() - started, time.thread_time() - started_cpu
             if max(took, used) >= STEP_SECONDS or stop.is_set():
                 if not self._rest(stop, max(used * REST, took)):
                     return False
-                started, started_cpu = time.monotonic(), _cpu_seconds()
+                started, started_cpu = time.monotonic(), time.thread_time()
         return not stop.is_set()
 
     # ---- what to prepare
@@ -155,7 +153,7 @@ class BackgroundPrep:
 
     def _run(self, stop):
         try:
-            os.setpriority(os.PRIO_PROCESS, threading.get_native_id(), 19)
+            lower_thread_priority()
         except (AttributeError, OSError):
             pass
         try:

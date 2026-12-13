@@ -14,11 +14,14 @@ import time
 from collections.abc import Mapping
 from contextlib import closing, redirect_stdout
 from pathlib import Path
+from rendered_pixels import visible_pixels
 from typing import TYPE_CHECKING
 
 import catalog
 from batch_prefetch import prefetch_batches
-from library_scope import ScopeViolation, shared_sha_sql, worker_connection
+from library_scope import shared_sha_sql, worker_connection
+from platform_compat import default_data_root, local_model, torch_device, torch_inference_dtype
+from worker_handoff import ResultBatches
 import semantic_index
 import timing_events
 from video_frames import VIDEO_EXTENSIONS, extract_video_frames
@@ -26,7 +29,7 @@ from video_frames import VIDEO_EXTENSIONS, extract_video_frames
 if TYPE_CHECKING:
     from PIL import Image
 
-MODEL_ID = "mistralai/Mistral-Multimodal-Embed-1B"
+MODEL_ID = semantic_index.CLIPSTRAL_MODEL_ID
 BATCH_TIMING_UNIT = "batch-processing"
 MEDIA_MODES = ("videos", "long_images", "all")
 _VIDEO_SQL = "a.media_kind = 'other' AND LOWER(a.extension) IN (" + ", ".join(
@@ -35,8 +38,8 @@ _VIDEO_SQL = "a.media_kind = 'other' AND LOWER(a.extension) IN (" + ", ".join(
 _TIMING = {"analysis_kind": "clipstral_index", "task": "clipstral-index", "model_id": MODEL_ID}
 
 
-def python_executable() -> str:
-    python = Path.home() / ".local/share/image-library/venvs/blue-eye/bin/python"
+def python_executable(worker_root=None) -> str:
+    python = (worker_root or default_data_root()) / "venvs/blue-eye/bin/python"
     return str(python) if python.is_file() and os.access(python, os.X_OK) else sys.executable
 
 
@@ -114,12 +117,17 @@ def clipstral_status(connection: sqlite3.Connection, source_id: int | None) -> d
 
 class ClipstralEncoder:
     def __init__(self, model_id: str = MODEL_ID) -> None:
+        if sys.platform == "darwin":
+            # Unsupported MPS operators in the text encoder can run on CPU.
+            os.environ.setdefault("PYTORCH_ENABLE_MPS_FALLBACK", "1")
         import torch
         from transformers import AutoImageProcessor, AutoModel, AutoProcessor, AutoTokenizer
 
         self.torch = torch
-        self.device = "cuda" if torch.cuda.is_available() and torch.cuda.is_bf16_supported() else "cpu"
-        self.dtype = torch.bfloat16 if self.device == "cuda" else torch.float32
+        self.device = torch_device(torch)
+        self.dtype = torch_inference_dtype(torch, self.device)
+        if model_id == MODEL_ID:
+            model_id = local_model("clipstral", model_id)
         try:
             self.processor = AutoProcessor.from_pretrained(model_id, trust_remote_code=True)
         except ValueError:
@@ -242,20 +250,22 @@ def _asset_path(
 
 
 def _read_image(path: Path) -> Image.Image:
-    from PIL import Image, ImageOps
+    from PIL import Image
 
     if path.suffix.lower() in catalog.HEIF_EXTENSIONS:
         import pillow_heif
 
         pillow_heif.register_heif_opener()
     with Image.open(path) as image:
-        return ImageOps.exif_transpose(image).convert("RGB")
+        return visible_pixels(image)
 
 
 def _index(args: argparse.Namespace, stopped) -> None:
     from PIL.Image import DecompressionBombError
 
-    with closing(worker_connection(args.database)) as connection:
+    with closing(worker_connection(args.database, readonly=True)) as connection, ResultBatches(
+        connection, args.worker_run, ("asset_embeddings", "zero_shot_prompt_cache")
+    ) as results:
         connection.row_factory = sqlite3.Row
         source_id = catalog.get_source_id(connection, args.source_identity)
         root = Path(connection.execute("SELECT linux_root FROM sources WHERE id = ?", (source_id,)).fetchone()[0])
@@ -267,13 +277,20 @@ def _index(args: argparse.Namespace, stopped) -> None:
         if skipped:
             timing_events.item(status="skipped", seconds=None, item_count=skipped,
                                error_code="shared_sha_outside_scope", checked=False, **_TIMING)
+        needs_prompts = semantic_index.cached_prompt_vectors(connection) is None
         if not candidates:
             timing_events.progress(0, total=0, written=0, skipped=skipped, failed=0)
-            return
+            if not needs_prompts:
+                return
         if stopped():
             return
         with timing_events.StageTimer(stage="load", **_TIMING):
             encoder = ClipstralEncoder()
+        if needs_prompts:
+            vectors_json = json.dumps(semantic_index.encode_prompts(encoder))
+            with results.writing():
+                results.db.execute("INSERT INTO zero_shot_prompt_cache VALUES (?, ?, ?)",
+                                   (MODEL_ID, semantic_index.prompt_key(), vectors_json))
         pace = {"quiet": 0.08, "balanced": 0.03, "full": 0.0}[args.performance_tier]
         decoder = worker_connection(args.database, readonly=True, check_same_thread=False)
         decoder.row_factory = sqlite3.Row
@@ -327,46 +344,32 @@ def _index(args: argparse.Namespace, stopped) -> None:
                     if vector is not None:
                         pending.append((index, row["sha256"], vector))
                     status = "succeeded" if vector is not None else (
-                        "skipped" if error_code == "missing_file" else "failed"
+                        "skipped" if error_code in {"missing_file", "DecompressionBombError"} else "failed"
                     )
                     events.append((index, status, error_code))
-                rejected = set()
-                with connection:
-                    # ABORT rolls back the statement that encountered a scope conflict.
-                    # Revert earlier statements from executemany before retrying individually.
-                    connection.execute("BEGIN IMMEDIATE")
-                    indexed_at = catalog.utc_now()
-                    connection.execute("SAVEPOINT clipstral_batch")
-                    try:
-                        semantic_index.upsert_embeddings(
-                            connection, source_id, MODEL_ID, [(sha, vector) for _, sha, vector in pending], indexed_at,
-                        )
-                    except ScopeViolation:
-                        connection.execute("ROLLBACK TO clipstral_batch")
-                        for index, sha, vector in pending:
-                            try:
-                                semantic_index.upsert_embeddings(connection, source_id, MODEL_ID, [(sha, vector)], indexed_at)
-                            except ScopeViolation:
-                                rejected.add(index)
-                    connection.execute("RELEASE clipstral_batch")
+                indexed_at = catalog.utc_now()
+                for _, sha, vector in pending:
+                    with results.writing():
+                        semantic_index.upsert_embeddings(results.db, source_id, MODEL_ID, [(sha, vector)], indexed_at)
+                results.item(len(batch) - len(pending))
                 # Decoding overlaps inference and a batch shares one model call.
                 # Use elapsed time between commits to measure throughput.
                 committed_at = time.monotonic()
                 seconds = (committed_at - batch_started) / len(batch)
                 batch_started = committed_at
                 for index, status, error_code in events:
-                    if index in rejected:
-                        status, error_code = "skipped", "scope_changed"
                     timing_events.item(
                         status=status, seconds=seconds if status != "skipped" else None,
                         unit=BATCH_TIMING_UNIT,
                         index=index, total=len(candidates), error_code=error_code,
                         sha256=candidates[index - 1]["sha256"], **_TIMING,
                     )
-                print(f"{events[-1][0]} / {len(candidates)}; saved {len(pending) - len(rejected)}", flush=True)
+                print(f"{events[-1][0]} / {len(candidates)}; saved {len(pending)}", flush=True)
                 if pace and not stopped():
                     time.sleep(pace * len(batch))
         finally:
+            if stopped():
+                results.close(publish=False)
             decoder.close()
 
 
@@ -390,11 +393,12 @@ def main(argv: list[str] | None = None) -> int:
     parser = argparse.ArgumentParser(description="为视频和原生比例图片建立搜索索引")
     parser.add_argument("--query-worker", action="store_true")
     parser.add_argument("--database")
+    parser.add_argument("--worker-run", type=Path)
     parser.add_argument("--source-identity")
     parser.add_argument("--preview-root")
     parser.add_argument("--media-mode", choices=MEDIA_MODES, default="videos")
     parser.add_argument("--limit", type=int, default=0)
-    parser.add_argument("--batch-size", type=int, default=8)
+    parser.add_argument("--batch-size", type=int, default=2 if sys.platform == "darwin" else 8)
     parser.add_argument("--performance-tier", choices=("balanced", "full", "quiet"), default="balanced")
     parser.add_argument("--force", action="store_true")
     parser.add_argument("--scope", choices=("active", "archived", "all"), default="active")
@@ -402,7 +406,7 @@ def main(argv: list[str] | None = None) -> int:
     args = parser.parse_args(argv)
     if args.query_worker:
         return _query_worker()
-    if not args.database or not args.source_identity:
+    if not args.database or not args.source_identity or not args.worker_run:
         parser.error("请指定图片库数据库和来源")
     if args.limit < 0 or args.batch_size < 1:
         parser.error("处理数量不能小于零，批量大小必须大于零")

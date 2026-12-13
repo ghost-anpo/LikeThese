@@ -1,0 +1,31 @@
+id = "color-spectrum"
+name = "Color Spectrum"
+version = "1"
+description = "提取图片的主要颜色"
+capability = "color"
+recommended = true
+
+[model]
+repo = ""
+revision = ""
+license = ""
+license_url = ""
+gated = false
+download_mb = 0
+vram_mb = 0
+
+[runtime]
+venv = "color"
+gpu = false
+
+[install]
+python = ">=3.11"
+requirements.linux = ["pillow==11.2.1", "numpy==2.2.6"]
+requirements.macos = ["pillow==11.2.1", "numpy==2.2.6"]
+
+[tasks]
+ids = ["color-spectrum"]
+
+[results]
+analysis_kind = "color_spectrum"
+model_id = ""

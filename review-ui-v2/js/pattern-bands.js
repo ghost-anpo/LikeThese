@@ -2,6 +2,13 @@ import { button, node, run } from './dom.js';
 
 const boundary = (percent) => Math.fround(percent / 100);
 
+// Scores and cutoffs are float32. Never round a near miss up to the cutoff.
+export function matchPercent(score) {
+  let tenths = Math.floor(score * 1000);
+  if (score >= Math.fround((tenths + 1) / 1000)) tenths++;
+  return tenths / 10 + '%';
+}
+
 export function scoreBands(scores, floor, excluded) {
   const bands = [];
   for (let high = 100; high > floor || !bands.length; high -= 5) {
@@ -23,7 +30,7 @@ export function evenSamples(entries) {
   return Array.from({ length: 6 }, (_, index) => entries[Math.round(index * (entries.length - 1) / 5)]);
 }
 
-export function createBandReview({ loadCards, makeCard, current }) {
+export function createBandReview({ loadCards, makeCard, syncCardPrivacy, current, markBatch }) {
   const root = node('section', 'pattern-band-review');
   root.hidden = true;
   const limit = node('input');
@@ -36,7 +43,15 @@ export function createBandReview({ loadCards, makeCard, current }) {
   field.append('分数下限 ', limit, '%');
   const list = node('div', 'pattern-bands');
   const divider = node('div', 'pattern-band-divider');
-  root.append(field, list);
+  const summary = node('span', 'work-muted');
+  const jump = button('跳到分界线', () => {
+    divider.style.scrollMarginTop = (root.parentElement.querySelector('.pattern-match-bar').offsetHeight + 12) + 'px';
+    divider.scrollIntoView({ block: 'start' });
+  });
+  jump.hidden = true;
+  const controls = node('div', 'pattern-band-controls');
+  controls.append(field, jump, summary);
+  root.append(controls, list);
   let scores = [];
   let excluded = new Set();
   let floor = 40;
@@ -47,9 +62,26 @@ export function createBandReview({ loadCards, makeCard, current }) {
 
   function placeDivider() {
     divider.remove();
+    jump.hidden = true;
+    summary.textContent = '';
     if (threshold === undefined || !groups.some(({ shown }) => shown.length)) return;
-    divider.textContent = Math.round(threshold * 100) + '% 以上归入这个模板';
+    const cutoff = Math.round(threshold * 100);
+    if (floor > cutoff) {
+      summary.textContent = '分数下限高于相册阈值，调低下限可查看分界线。';
+      return;
+    }
+    jump.hidden = false;
+    divider.textContent = cutoff + '% 以上归入这个相册';
     const minimum = Math.fround(threshold);
+    let above = 0;
+    let total = 0;
+    for (const { entries } of groups) {
+      total += entries.length;
+      if (entries.at(-1)[1] >= minimum) above += entries.length;
+      else if (entries[0][1] >= minimum) above += entries.findIndex(([, score]) => score < minimum);
+    }
+    summary.textContent = '当前范围内未标注 · 已达阈值 ' + above.toLocaleString() + ' 张 · 阈值以下 ' +
+      (total - above).toLocaleString() + ' 张';
     for (const group of groups) {
       const below = group.shown.find(([, score]) => score < minimum);
       if (below) {
@@ -74,6 +106,7 @@ export function createBandReview({ loadCards, makeCard, current }) {
         group.shown.push(entry);
       }
     }
+    syncCardPrivacy(fragment);
     group.grid.replaceChildren(fragment);
   }
 
@@ -84,12 +117,30 @@ export function createBandReview({ loadCards, makeCard, current }) {
     const range = band.low === band.high ? band.high + '%' : band.low + '–' + band.high + '%';
     const title = node('h3', '', range + ' · ' + band.entries.length.toLocaleString() + ' 张');
     const grid = node('div', 'pattern-grid');
-    const group = { section, grid, shown: [], cards: new Map(), sample: evenSamples(band.entries) };
+    const group = { section, grid, entries: band.entries, shown: [], cards: new Map(), sample: evenSamples(band.entries) };
     bar.append(title);
     if (band.entries.length > 6) {
       let expanded = false;
+      let remaining = band.entries.filter((entry) => !group.sample.includes(entry));
+      const another = button('换一批', () => run(async () => {
+        another.disabled = toggle.disabled = true;
+        try {
+          const pool = remaining.length ? remaining : band.entries;
+          const entries = evenSamples(pool);
+          const missing = entries.map(([sha]) => sha).filter((sha) => !group.cards.has(sha));
+          const cards = missing.length ? await loadCards(missing) : new Map();
+          if (version !== renderVersion || !current()) return;
+          remaining = pool.filter((entry) => !entries.includes(entry));
+          another.textContent = remaining.length ? '换一批' : '回到首批';
+          group.sample = entries;
+          showCards(group, entries, cards);
+          placeDivider();
+        } finally {
+          another.disabled = toggle.disabled = false;
+        }
+      }));
       const toggle = button('查看全部', () => run(async () => {
-        toggle.disabled = true;
+        another.disabled = toggle.disabled = true;
         try {
           const entries = expanded ? group.sample : band.entries;
           let cards = new Map();
@@ -99,16 +150,22 @@ export function createBandReview({ loadCards, makeCard, current }) {
           }
           if (version !== renderVersion || !current()) return;
           expanded = !expanded;
+          another.hidden = expanded;
           showCards(group, entries, cards);
           toggle.textContent = expanded ? '收起' : '查看全部';
           toggle.setAttribute('aria-expanded', String(expanded));
           placeDivider();
         } finally {
-          toggle.disabled = false;
+          another.disabled = toggle.disabled = false;
         }
       }));
       toggle.setAttribute('aria-expanded', 'false');
-      bar.append(toggle);
+      bar.append(another, toggle);
+    }
+    if (markBatch) {
+      for (const [label, text] of [['positive', '本批为正例'], ['negative', '本批为负例']]) {
+        bar.append(button(text, () => run(() => markBatch(label, group.shown.map(([sha]) => sha)))));
+      }
     }
     section.append(bar, grid);
     return group;
@@ -140,6 +197,10 @@ export function createBandReview({ loadCards, makeCard, current }) {
 
   return {
     root,
+    jumpToThreshold() {
+      if (!jump.hidden) jump.click();
+      else root.scrollIntoView({ block: 'center' });
+    },
     async show(visible) {
       root.hidden = !visible;
       if (visible && needsRender) await render();

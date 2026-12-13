@@ -55,7 +55,7 @@ assert.deepEqual([...mainNav.matchAll(/data-view="([^"]+)"/g)].map((match) => ma
   ['gallery', 'albums', 'people', 'review']);
 const toolsNav = index.match(/<details class="sidebar-overview sidebar-tools">([\s\S]*?)<\/details>/)[1];
 assert.deepEqual([...toolsNav.matchAll(/data-view="([^"]+)"/g)].map((match) => match[1]),
-  ['insights', 'output', 'tasks', 'archive']);
+  ['insights', 'output', 'tasks']);
 const privacyBar = index.match(/<header class="privacy-bar"[^>]*>([\s\S]*?)<\/header>/)[1];
 assert(privacyBar.includes('id="space-switch"') && privacyBar.includes('id="privacy-blur-toggle"'));
 assert(index.includes('data-org-status="pending"'), 'organize workbench must keep its default pending tab');
@@ -453,3 +453,13 @@ assert.equal(textPrivacy({ model: { privacySignals: ['none'] } }), false);
 
 console.log('UI structure and selection behavior checks passed');
 
+
+const v2 = fs.readFileSync(path.join(__dirname, '../review-ui-v2/index.html'), 'utf8');
+const browseStrip = v2.split('data-flyout="browse"')[1].split('data-flyout="sort"')[0];
+const sortStrip = v2.split('data-flyout="sort"')[1].split('<span class="rail-sep">')[0];
+assert.deepEqual([...browseStrip.matchAll(/data-browse="([^"]+)"/g)].map((match) => match[1]),
+  ['grid', 'timeline', 'list', 'overview']);
+assert(!browseStrip.includes('data-sort=') && !browseStrip.includes('id="sort-dir-btn"'));
+assert.deepEqual([...sortStrip.matchAll(/data-sort="([^"]+)"/g)].map((match) => match[1]),
+  ['taken', 'mtime', 'name', 'aesthetic', 'size']);
+assert(!sortStrip.includes('data-browse=') && sortStrip.includes('id="sort-dir-btn"'));

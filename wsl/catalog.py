@@ -1,9 +1,5 @@
 #!/usr/bin/env python3
-"""Local SQLite catalog worker for image-library.
-
-The worker runs inside WSL, opens source files read-only, and stores only hashes,
-paths, classification candidates, and task state in a Linux-filesystem database.
-"""
+"""Local SQLite catalog for the native gallery service."""
 
 from __future__ import annotations
 
@@ -20,11 +16,52 @@ from datetime import datetime, timezone
 from pathlib import Path
 from typing import Any, Iterable
 
+import catalog_schema
+from multimodel_insights import ocr_privacy_sql, space_filter_sql, visual_risk_sql
 
-from multimodel_insights import space_filter_sql
 
-
-SCHEMA_VERSION = 30
+APPLICATION_ID = 0x494C4942  # ILIB
+SCHEMA_VERSION = 1
+_SMART_COLLECTIONS_SQL = """
+CREATE TABLE IF NOT EXISTS smart_collections (
+    id INTEGER PRIMARY KEY AUTOINCREMENT,
+    source_id INTEGER NOT NULL,
+    sub_scope TEXT NOT NULL DEFAULT '',
+    name TEXT NOT NULL,
+    query_text TEXT NOT NULL,
+    min_score REAL NOT NULL DEFAULT 0.08,
+    created_at TEXT NOT NULL,
+    updated_at TEXT NOT NULL,
+    pattern_mode TEXT CHECK(pattern_mode IN ('all','any')),
+    pattern_type TEXT NOT NULL DEFAULT '',
+    UNIQUE(source_id, sub_scope, name)
+)
+"""
+_SPECIALIZED_ANALYSIS_SQL = """
+CREATE TABLE IF NOT EXISTS specialized_analysis (
+    id INTEGER PRIMARY KEY,
+    source_id INTEGER NOT NULL REFERENCES sources(id),
+    sha256 TEXT NOT NULL,
+    model_id TEXT NOT NULL,
+    model_revision TEXT NOT NULL,
+    preprocessing_version INTEGER NOT NULL,
+    provider TEXT NOT NULL,
+    status TEXT NOT NULL CHECK (status IN ('succeeded', 'error')),
+    rating TEXT,
+    rating_scores_json TEXT,
+    general_tags_json TEXT,
+    character_tags_json TEXT,
+    thresholds_json TEXT,
+    label_data_sha256 TEXT,
+    analyzed_at TEXT NOT NULL,
+    error TEXT,
+    analysis_kind TEXT NOT NULL DEFAULT 'wd_tagger',
+    result_schema_version INTEGER NOT NULL DEFAULT 1,
+    result_json TEXT,
+    artifact_versions_json TEXT,
+    UNIQUE(source_id, sha256, analysis_kind, model_id, model_revision, preprocessing_version)
+)
+"""
 _PATTERN_TEMPLATES_SQL = """
 CREATE TABLE IF NOT EXISTS pattern_templates (
     id INTEGER PRIMARY KEY,
@@ -38,7 +75,9 @@ CREATE TABLE IF NOT EXISTS pattern_templates (
     aspect_prior_json TEXT NOT NULL DEFAULT '{}',
     created_at TEXT NOT NULL,
     updated_at TEXT NOT NULL,
-    transfer_destination_json TEXT
+    transfer_destination_json TEXT,
+    borrow_negatives INTEGER,
+    discovery INTEGER
 )
 """
 _PATTERN_SAMPLES_SQL = """
@@ -228,65 +267,45 @@ def resolve_database(raw_path: str) -> Path:
     return path
 
 
-def connect_database(raw_path: str, *, ocr_index_path=None) -> tuple[sqlite3.Connection, Path]:
+def _catalog_version(db: sqlite3.Connection) -> int:
+    version = db.execute("PRAGMA user_version").fetchone()[0]
+    app_id = db.execute("PRAGMA application_id").fetchone()[0]
+    if app_id == APPLICATION_ID and version == SCHEMA_VERSION:
+        return version
+    if not app_id and not version and not db.execute("SELECT 1 FROM sqlite_schema LIMIT 1").fetchone():
+        return 0
+    if app_id == APPLICATION_ID and version > SCHEMA_VERSION:
+        raise ValueError(f"目录库版本 v{version} 较新，请使用更新的程序打开。")
+    raise ValueError(f"无法直接打开此目录库（版本 {version}）。请保留原文件，先在副本上转换。")
+
+
+def connect_database(raw_path: str, *, private_on_create=False) -> tuple[sqlite3.Connection, Path]:
     path = resolve_database(raw_path)
-    if os.environ.get("IMAGE_LIBRARY_REVIEW_SUB_SCOPE") and str(path) == os.environ.get("IMAGE_LIBRARY_REVIEW_CATALOG"):
-        from library_scope import worker_connection
-
-        return worker_connection(path), path
     connection = sqlite3.connect(path)
-    connection.row_factory = sqlite3.Row
-    connection.execute("PRAGMA foreign_keys = ON")
-    connection.execute("PRAGMA journal_mode = WAL")
-    connection.execute("PRAGMA synchronous = FULL")
-    connection.execute("PRAGMA cache_size = -32768")
-    connection.execute("PRAGMA temp_store = MEMORY")
-    connection.execute("PRAGMA mmap_size = 268435456")
-    current_version = int(connection.execute("PRAGMA user_version").fetchone()[0])
-    if 0 < current_version < SCHEMA_VERSION:
-        timestamp = datetime.now().strftime("%Y%m%d-%H%M%S")
-        backup_path = path.with_name(
-            f"{path.stem}.schema-v{current_version}-backup-{timestamp}{path.suffix}"
-        )
-        backup_connection = sqlite3.connect(backup_path)
-        try:
-            connection.backup(backup_connection)
-        finally:
-            backup_connection.close()
-    initialize_schema(connection, ocr_index_path=ocr_index_path)
-    ensure_face_cluster_preferences(connection)
-    ensure_performance_indexes(connection)
-    invalidate_stale_classifications(connection)
-    return connection, path
+    try:
+        connection.row_factory = sqlite3.Row
+        version = _catalog_version(connection)
+        target = os.environ.get("IMAGE_LIBRARY_REVIEW_CATALOG")
+        if os.environ.get("IMAGE_LIBRARY_REVIEW_SUB_SCOPE") and target and path == Path(target).expanduser().resolve():
+            from library_scope import worker_connection
 
-
-def ensure_face_cluster_preferences(connection: sqlite3.Connection) -> None:
-    columns = ("is_pinned", "is_hidden")
-    existing = {row[1] for row in connection.execute("PRAGMA table_info(face_clusters)")}
-    if not existing or all(column in existing for column in columns):
-        return
-    with connection:
-        connection.execute("BEGIN IMMEDIATE")
-        existing = {row[1] for row in connection.execute("PRAGMA table_info(face_clusters)")}
-        for column in columns:
-            if column not in existing:
-                connection.execute(f"ALTER TABLE face_clusters ADD COLUMN {column} INTEGER NOT NULL DEFAULT 0")
-
-
-def ensure_performance_indexes(connection: sqlite3.Connection) -> None:
-    """Create composite read indexes idempotently for 10k+ library responsiveness."""
-    statements = (
-        "CREATE INDEX IF NOT EXISTS assets_source_state_sha256_idx ON assets(source_id, state, sha256)",
-        "CREATE INDEX IF NOT EXISTS asset_metadata_source_sha_taken_idx ON asset_metadata(source_id, sha256, taken_at)",
-        "CREATE INDEX IF NOT EXISTS asset_colors_source_color_sha_idx ON asset_colors(source_id, primary_color, sha256)",
-        "CREATE INDEX IF NOT EXISTS specialized_analysis_source_sha_kind_idx ON specialized_analysis(source_id, sha256, analysis_kind, status)",
-    )
-    for sql in statements:
-        try:
-            connection.execute(sql)
-        except sqlite3.OperationalError:
-            pass
-    connection.commit()
+            if not version:
+                raise ValueError("子文件夹任务需要已初始化的目录库")
+            connection.close()
+            return worker_connection(path), path
+        connection.execute("PRAGMA foreign_keys = ON")
+        if not version:
+            initialize_schema(connection, private_on_create=private_on_create)
+        connection.execute("PRAGMA journal_mode = WAL")
+        connection.execute("PRAGMA synchronous = FULL")
+        connection.execute("PRAGMA cache_size = -32768")
+        connection.execute("PRAGMA temp_store = MEMORY")
+        connection.execute("PRAGMA mmap_size = 268435456")
+        invalidate_stale_classifications(connection)
+        return connection, path
+    except BaseException:
+        connection.close()
+        raise
 
 
 NSFW_LEVEL_SCOPES = (
@@ -345,106 +364,52 @@ CREATE TABLE IF NOT EXISTS {table} (
 _MAIN_CATEGORY_VALUES_SQL = ", ".join(repr(category) for category in MAIN_CATEGORIES)
 
 
-def initialize_schema(connection: sqlite3.Connection, *, ocr_index_path=None) -> None:
-    current_version = int(connection.execute("PRAGMA user_version").fetchone()[0])
-    if current_version == 1:
-        migrate_schema_v1_to_v2(connection)
-        current_version = 2
-    if current_version == 2:
-        migrate_schema_v2_to_v3(connection)
-        current_version = 3
-    if current_version == 3:
-        migrate_schema_v3_to_v4(connection)
-        current_version = 4
-    if current_version == 4:
-        migrate_schema_v4_to_v5(connection)
-        current_version = 5
-    if current_version == 5:
-        migrate_schema_v5_to_v6(connection)
-        current_version = 6
-    if current_version == 6:
-        migrate_schema_v6_to_v7(connection)
-        current_version = 7
-    if current_version == 7:
-        migrate_schema_v7_to_v8(connection)
-        current_version = 8
-    if current_version == 8:
-        migrate_schema_v8_to_v9(connection)
-        current_version = 9
-    if current_version == 9:
-        migrate_schema_v9_to_v10(connection)
-        current_version = 10
-    if current_version == 10:
-        migrate_schema_v10_to_v11(connection)
-        current_version = 11
-    if current_version == 11:
-        migrate_schema_v11_to_v12(connection)
-        current_version = 12
-    if current_version == 12:
-        migrate_schema_v12_to_v13(connection)
-        current_version = 13
-    if current_version == 13:
-        migrate_schema_v13_to_v14(connection)
-        current_version = 14
-    if current_version == 14:
-        migrate_schema_v14_to_v15(connection)
-        current_version = 15
-    if current_version == 15:
-        migrate_schema_v15_to_v16(connection)
-        current_version = 16
-    if current_version == 16:
-        migrate_schema_v16_to_v17(connection)
-        current_version = 17
-    if current_version == 17:
-        migrate_schema_v17_to_v18(connection)
-        current_version = 18
-    if current_version == 18:
-        migrate_schema_v18_to_v19(connection)
-        current_version = 19
-    if current_version == 19:
-        migrate_schema_v19_to_v20(connection)
-        current_version = 20
-    if current_version == 20:
-        migrate_schema_v20_to_v21(connection)
-        current_version = 21
-    if current_version == 21:
-        migrate_schema_v21_to_v22(connection)
-        current_version = 22
-    if current_version == 22:
-        migrate_schema_v22_to_v23(connection)
-        current_version = 23
-    if current_version == 23:
-        migrate_schema_v23_to_v24(connection)
-        current_version = 24
-    if current_version == 24:
-        migrate_schema_v24_to_v25(connection, ocr_index_path)
-        current_version = 25
-    if current_version == 25:
-        with connection:
-            connection.execute("BEGIN IMMEDIATE")
-            if connection.execute("PRAGMA user_version").fetchone()[0] == 25:
-                _create_transfer_tables(connection)
-                connection.execute("PRAGMA user_version = 26")
-        current_version = 26
-    if current_version == 26:
-        with connection:
-            connection.execute("BEGIN IMMEDIATE")
-            if connection.execute("PRAGMA user_version").fetchone()[0] == 26:
-                columns = {row[1] for row in connection.execute("PRAGMA table_info(pattern_templates)")}
-                if "transfer_destination_json" not in columns:
-                    connection.execute("ALTER TABLE pattern_templates ADD COLUMN transfer_destination_json TEXT")
-                connection.execute("PRAGMA user_version = 27")
-        current_version = 27
-    if current_version not in (0, 27, 28, 29, SCHEMA_VERSION):
-        raise RuntimeError(
-            f"unsupported catalog schema {current_version}; expected {SCHEMA_VERSION}"
-        )
+def create_collection_overrides(connection):
+    connection.execute("""CREATE TABLE IF NOT EXISTS collection_overrides (
+        collection_id INTEGER NOT NULL REFERENCES smart_collections(id) ON DELETE CASCADE,
+        sha256 TEXT NOT NULL,
+        included INTEGER NOT NULL CHECK(included IN (0,1)),
+        PRIMARY KEY(collection_id, sha256)
+    ) WITHOUT ROWID""")
 
+
+def create_combination_schema(connection):
+    create_collection_overrides(connection)
+    for table, fields in (
+        ("smart_collections", ("pattern_mode TEXT CHECK(pattern_mode IN ('all','any'))",
+                               "pattern_type TEXT NOT NULL DEFAULT ''")),
+        ("pattern_templates", ("borrow_negatives INTEGER", "discovery INTEGER")),
+    ):
+        columns = {row[1] for row in connection.execute(f"PRAGMA table_info({table})")}
+        for field in fields:
+            if field.split()[0] not in columns:
+                connection.execute(f"ALTER TABLE {table} ADD COLUMN {field}")
+    connection.execute("""CREATE TABLE IF NOT EXISTS collection_terms (
+        collection_id INTEGER NOT NULL REFERENCES smart_collections(id) ON DELETE CASCADE,
+        position INTEGER NOT NULL,
+        template_id INTEGER NOT NULL REFERENCES pattern_templates(id) ON DELETE RESTRICT,
+        excluded INTEGER NOT NULL CHECK(excluded IN (0,1)),
+        threshold REAL,
+        PRIMARY KEY(collection_id, position),
+        UNIQUE(collection_id, template_id)
+    )""")
+    connection.execute("CREATE INDEX IF NOT EXISTS terms_by_template ON collection_terms(template_id)")
+    connection.execute("""CREATE TRIGGER IF NOT EXISTS pattern_policy_changed
+        AFTER UPDATE OF borrow_negatives ON pattern_templates
+        WHEN NEW.borrow_negatives IS NOT OLD.borrow_negatives BEGIN
+        UPDATE pattern_source_versions SET examples=examples+1 WHERE source_id=NEW.source_id;
+        END""")
+
+
+def initialize_schema(connection: sqlite3.Connection, *, private_on_create=False) -> None:
+    _catalog_version(connection)
     organization_state_sql = _ORGANIZATION_STATE_SQL.format(
         table="organization_state", categories=_MAIN_CATEGORY_VALUES_SQL,
     )
-    connection.executescript(
-        f"""
+    features = ";\n".join(catalog_schema.FEATURES)
+    with connection:
+        connection.executescript(f"""
+        BEGIN IMMEDIATE;
         CREATE TABLE IF NOT EXISTS sources (
             id INTEGER PRIMARY KEY,
             identity TEXT NOT NULL UNIQUE,
@@ -524,16 +489,7 @@ def initialize_schema(connection: sqlite3.Connection, *, ocr_index_path=None) ->
         CREATE INDEX IF NOT EXISTS assets_content_idx
             ON assets(source_id, content_type, sensitivity, review_required);
 
-        CREATE TABLE IF NOT EXISTS smart_collections (
-            id INTEGER PRIMARY KEY AUTOINCREMENT,
-            source_id INTEGER NOT NULL,
-            name TEXT NOT NULL,
-            query_text TEXT NOT NULL,
-            min_score REAL NOT NULL DEFAULT 0.08,
-            created_at TEXT NOT NULL,
-            updated_at TEXT NOT NULL,
-            UNIQUE(source_id, name)
-        );
+        {_SMART_COLLECTIONS_SQL};
 
         CREATE TABLE IF NOT EXISTS asset_embeddings (
             source_id INTEGER NOT NULL,
@@ -623,29 +579,7 @@ def initialize_schema(connection: sqlite3.Connection, *, ocr_index_path=None) ->
         CREATE INDEX IF NOT EXISTS manual_artwork_history_source_sha_idx
             ON manual_artwork_history(source_id, sha256, id);
 
-        CREATE TABLE IF NOT EXISTS specialized_analysis (
-            id INTEGER PRIMARY KEY,
-            source_id INTEGER NOT NULL REFERENCES sources(id),
-            sha256 TEXT NOT NULL,
-            model_id TEXT NOT NULL,
-            model_revision TEXT NOT NULL,
-            preprocessing_version INTEGER NOT NULL,
-            provider TEXT NOT NULL,
-            status TEXT NOT NULL CHECK (status IN ('succeeded', 'error')),
-            rating TEXT,
-            rating_scores_json TEXT,
-            general_tags_json TEXT,
-            character_tags_json TEXT,
-            thresholds_json TEXT,
-            label_data_sha256 TEXT,
-            analyzed_at TEXT NOT NULL,
-            error TEXT,
-            analysis_kind TEXT NOT NULL DEFAULT 'wd_tagger',
-            result_schema_version INTEGER NOT NULL DEFAULT 1,
-            result_json TEXT,
-            artifact_versions_json TEXT,
-            UNIQUE(source_id, sha256, model_id, model_revision, preprocessing_version)
-        );
+        {_SPECIALIZED_ANALYSIS_SQL};
 
         CREATE INDEX IF NOT EXISTS specialized_analysis_source_sha_idx
             ON specialized_analysis(source_id, sha256, analyzed_at DESC);
@@ -837,235 +771,22 @@ def initialize_schema(connection: sqlite3.Connection, *, ocr_index_path=None) ->
             updated_at TEXT NOT NULL,
             PRIMARY KEY(source_id, sha256)
         );
-        """
-    )
-    upgrade_manual_privacy_constraints(connection)
-    if current_version == 0:
+        CREATE TABLE IF NOT EXISTS deleted_source_ids (id INTEGER PRIMARY KEY);
+        {features};
+        CREATE INDEX IF NOT EXISTS assets_source_state_sha256_idx ON assets(source_id, state, sha256);
+        CREATE INDEX IF NOT EXISTS asset_metadata_source_sha_taken_idx ON asset_metadata(source_id, sha256, taken_at);
+        CREATE INDEX IF NOT EXISTS asset_colors_source_color_sha_idx ON asset_colors(source_id, primary_color, sha256);
+        CREATE INDEX IF NOT EXISTS specialized_analysis_source_sha_kind_idx ON specialized_analysis(source_id, sha256, analysis_kind, status);
+        """)
         _create_pattern_tables(connection)
         _create_transfer_tables(connection)
-    if current_version in (0, 27, 28):
-        with connection:
-            connection.execute("BEGIN IMMEDIATE")
-            installed_version = connection.execute("PRAGMA user_version").fetchone()[0]
-            if installed_version < 29:
-                if installed_version == 28:
-                    _upgrade_pattern_manual_versions(connection)
-                _create_pattern_versions(connection)
-                connection.execute("PRAGMA user_version = 29")
-    if current_version in (0, 27, 28, 29):
-        with connection:
-            connection.execute("BEGIN IMMEDIATE")
-            if connection.execute("PRAGMA user_version").fetchone()[0] == 29:
-                connection.execute(_PATTERN_REMOVALS_SQL)
-                connection.execute(f"PRAGMA user_version = {SCHEMA_VERSION}")
-
-
-def upgrade_manual_privacy_constraints(connection: sqlite3.Connection) -> None:
-    """Expand privacy constraints for catalogs already at the current schema version."""
-    def outdated_tables() -> list[str]:
-        return [
-            table for table, sql in connection.execute(
-                "SELECT name, sql FROM sqlite_master WHERE type = 'table' "
-                "AND name IN ('manual_privacy_state', 'manual_privacy_history')"
-            )
-            if ("'nsfw'" if table == "manual_privacy_state" else "'set_nsfw'") not in sql
-        ]
-
-    if not outdated_tables():
-        return
-    connection.execute("BEGIN IMMEDIATE")
-    with connection:
-        for table in outdated_tables():
-            schema_objects = connection.execute(
-                "SELECT sql FROM sqlite_master WHERE tbl_name = ? "
-                "AND type IN ('index', 'trigger') AND sql IS NOT NULL", (table,),
-            ).fetchall()
-            replacement = f"{table}_upgrade"
-            connection.execute(f"CREATE TABLE {replacement} ({_MANUAL_PRIVACY_TABLES[table]})")
-            connection.execute(f"INSERT INTO {replacement} SELECT * FROM {table}")
-            connection.execute(f"DROP TABLE {table}")
-            connection.execute(f"ALTER TABLE {replacement} RENAME TO {table}")
-            for (sql,) in schema_objects:
-                connection.execute(sql)
-
-
-def migrate_schema_v1_to_v2(connection: sqlite3.Connection) -> None:
-    columns = {
-        str(row[1]) for row in connection.execute("PRAGMA table_info(assets)").fetchall()
-    }
-    additions = {
-        "classification_schema_version": "INTEGER NOT NULL DEFAULT 0",
-        "capture_type": "TEXT",
-        "visual_medium": "TEXT",
-        "purpose_tags_json": "TEXT",
-        "subject_tags_json": "TEXT",
-    }
-    connection.execute("BEGIN IMMEDIATE")
-    try:
-        for name, declaration in additions.items():
-            if name not in columns:
-                connection.execute(f"ALTER TABLE assets ADD COLUMN {name} {declaration}")
-        connection.execute(
-            """
-            UPDATE assets SET classification_status = 'pending',
-                classification_schema_version = 0, classification_error = NULL
-            WHERE classifier_supported = 1 AND state = 'active'
-            """
-        )
-        connection.execute("PRAGMA user_version = 2")
-        connection.commit()
-    except Exception:
-        connection.rollback()
-        raise
-
-
-def migrate_schema_v2_to_v3(connection: sqlite3.Connection) -> None:
-    columns = {
-        str(row[1]) for row in connection.execute("PRAGMA table_info(assets)").fetchall()
-    }
-    connection.execute("BEGIN IMMEDIATE")
-    try:
-        if "preprocessing_version" not in columns:
-            connection.execute(
-                "ALTER TABLE assets ADD COLUMN preprocessing_version INTEGER NOT NULL DEFAULT 0"
-            )
-        connection.execute(
-            """
-            UPDATE assets SET preprocessing_version = ?
-            WHERE extension NOT IN ('.heic', '.heif')
-            """,
-            (DEFAULT_PREPROCESSING_VERSION,),
-        )
-        connection.execute("PRAGMA user_version = 3")
-        connection.commit()
-    except Exception:
-        connection.rollback()
-        raise
-
-
-def migrate_schema_v3_to_v4(connection: sqlite3.Connection) -> None:
-    columns = {
-        str(row[1]) for row in connection.execute("PRAGMA table_info(assets)").fetchall()
-    }
-    additions = {
-        "scene_tags_json": "TEXT",
-        "document_tags_json": "TEXT",
-        "ui_tags_json": "TEXT",
-        "privacy_signals_json": "TEXT",
-        "quality_tags_json": "TEXT",
-        "artwork_tags_json": "TEXT",
-    }
-    connection.execute("BEGIN IMMEDIATE")
-    try:
-        for name, declaration in additions.items():
-            if name not in columns:
-                connection.execute(f"ALTER TABLE assets ADD COLUMN {name} {declaration}")
-        connection.execute("PRAGMA user_version = 4")
-        connection.commit()
-    except Exception:
-        connection.rollback()
-        raise
-
-
-def migrate_schema_v4_to_v5(connection: sqlite3.Connection) -> None:
-    connection.execute("BEGIN IMMEDIATE")
-    try:
-        statements = (
-            """CREATE TABLE IF NOT EXISTS review_state (
-                source_id INTEGER NOT NULL REFERENCES sources(id),
-                sha256 TEXT NOT NULL,
-                status TEXT NOT NULL CHECK (status IN ('approved', 'corrected', 'deferred')),
-                standard_json TEXT,
-                note TEXT,
-                updated_at TEXT NOT NULL,
-                PRIMARY KEY(source_id, sha256)
-            )""",
-            """CREATE TABLE IF NOT EXISTS review_history (
-                id INTEGER PRIMARY KEY,
-                source_id INTEGER NOT NULL REFERENCES sources(id),
-                sha256 TEXT NOT NULL,
-                action TEXT NOT NULL CHECK (action IN ('approved', 'corrected', 'deferred', 'reopened')),
-                before_json TEXT,
-                after_json TEXT,
-                note TEXT,
-                created_at TEXT NOT NULL
-            )""",
-            """CREATE INDEX IF NOT EXISTS review_state_source_status_idx
-                ON review_state(source_id, status, updated_at)""",
-            """CREATE INDEX IF NOT EXISTS review_history_source_sha_idx
-                ON review_history(source_id, sha256, id)""",
-        )
-        for statement in statements:
-            connection.execute(statement)
-        connection.execute("PRAGMA user_version = 5")
-        connection.commit()
-        connection.execute("PRAGMA optimize")
-    except Exception:
-        connection.rollback()
-        raise
-
-
-def migrate_schema_v5_to_v6(connection: sqlite3.Connection) -> None:
-    connection.execute("BEGIN IMMEDIATE")
-    try:
-        connection.execute(
-            """CREATE TABLE IF NOT EXISTS specialized_analysis (
-                id INTEGER PRIMARY KEY,
-                source_id INTEGER NOT NULL REFERENCES sources(id),
-                sha256 TEXT NOT NULL,
-                model_id TEXT NOT NULL,
-                model_revision TEXT NOT NULL,
-                preprocessing_version INTEGER NOT NULL,
-                provider TEXT NOT NULL,
-                status TEXT NOT NULL CHECK (status IN ('succeeded', 'error')),
-                rating TEXT,
-                rating_scores_json TEXT,
-                general_tags_json TEXT,
-                character_tags_json TEXT,
-                thresholds_json TEXT,
-                label_data_sha256 TEXT,
-                analyzed_at TEXT NOT NULL,
-                error TEXT,
-                UNIQUE(source_id, sha256, model_id, model_revision, preprocessing_version)
-            )"""
-        )
-        connection.execute(
-            """CREATE INDEX IF NOT EXISTS specialized_analysis_source_sha_idx
-                ON specialized_analysis(source_id, sha256, analyzed_at DESC)"""
-        )
-        connection.execute("PRAGMA user_version = 6")
-        connection.commit()
-        connection.execute("PRAGMA optimize")
-    except Exception:
-        connection.rollback()
-        raise
-
-
-def migrate_schema_v6_to_v7(connection: sqlite3.Connection) -> None:
-    columns = {
-        str(row[1]) for row in connection.execute("PRAGMA table_info(specialized_analysis)").fetchall()
-    }
-    additions = {
-        "analysis_kind": "TEXT NOT NULL DEFAULT 'wd_tagger'",
-        "result_schema_version": "INTEGER NOT NULL DEFAULT 1",
-        "result_json": "TEXT",
-        "artifact_versions_json": "TEXT",
-    }
-    connection.execute("BEGIN IMMEDIATE")
-    try:
-        for name, declaration in additions.items():
-            if name not in columns:
-                connection.execute(f"ALTER TABLE specialized_analysis ADD COLUMN {name} {declaration}")
-        connection.execute(
-            """CREATE INDEX IF NOT EXISTS specialized_analysis_source_kind_sha_idx
-               ON specialized_analysis(source_id, analysis_kind, sha256, analyzed_at DESC)"""
-        )
-        connection.execute("PRAGMA user_version = 7")
-        connection.commit()
-        connection.execute("PRAGMA optimize")
-    except Exception:
-        connection.rollback()
-        raise
+        _create_pattern_versions(connection)
+        connection.execute(_PATTERN_REMOVALS_SQL)
+        create_combination_schema(connection)
+        if private_on_create and connection.execute("PRAGMA user_version").fetchone()[0] == 0:
+            connection.execute("INSERT OR IGNORE INTO project_preferences VALUES ('unratedPictures', 'private')")
+        connection.execute(f"PRAGMA application_id = {APPLICATION_ID}")
+        connection.execute(f"PRAGMA user_version = {SCHEMA_VERSION}")
 
 
 def general_vision_result_from_asset(row: sqlite3.Row) -> dict[str, Any]:
@@ -1109,7 +830,7 @@ def upsert_general_vision_evidence(
              result_json, artifact_versions_json
            ) VALUES (?, ?, ?, ?, ?, 'Ollama', 'succeeded', ?,
              'general_vision_classifier', ?, ?, ?)
-           ON CONFLICT(source_id, sha256, model_id, model_revision, preprocessing_version)
+           ON CONFLICT
            DO UPDATE SET provider = excluded.provider, status = excluded.status,
              analyzed_at = excluded.analyzed_at, error = NULL,
              analysis_kind = excluded.analysis_kind,
@@ -1128,578 +849,9 @@ def upsert_general_vision_evidence(
     )
 
 
-def migrate_schema_v7_to_v8(connection: sqlite3.Connection) -> None:
-    connection.execute("BEGIN IMMEDIATE")
-    try:
-        rows = connection.execute(
-            """SELECT * FROM (
-                 SELECT a.*, ROW_NUMBER() OVER (
-                   PARTITION BY a.source_id, a.sha256
-                   ORDER BY a.classified_at DESC, a.id DESC
-                 ) AS content_order
-                 FROM assets a
-                 WHERE a.classification_status = 'classified'
-               ) WHERE content_order = 1"""
-        ).fetchall()
-        for row in rows:
-            ollama_version = str(row["model_version"] or "unknown")
-            upsert_general_vision_evidence(
-                connection, int(row["source_id"]), str(row["sha256"]),
-                str(row["model"] or "unknown-general-vision-model"),
-                f"legacy-ollama:{ollama_version}", int(row["preprocessing_version"]),
-                str(row["classified_at"] or utc_now()), general_vision_result_from_asset(row),
-                ollama_version,
-            )
-        connection.execute("PRAGMA user_version = 8")
-        connection.commit()
-        connection.execute("PRAGMA optimize")
-    except Exception:
-        connection.rollback()
-        raise
-
-
-def migrate_schema_v8_to_v9(connection: sqlite3.Connection) -> None:
-    """Add explicit current model profiles and append-only execution history."""
-    connection.execute("BEGIN IMMEDIATE")
-    try:
-        connection.execute(
-            """CREATE TABLE IF NOT EXISTS model_profiles (
-                profile_key TEXT PRIMARY KEY,
-                analysis_kind TEXT NOT NULL,
-                model_id TEXT NOT NULL,
-                model_revision TEXT NOT NULL,
-                preprocessing_version INTEGER NOT NULL,
-                result_schema_version INTEGER NOT NULL,
-                profile_json TEXT NOT NULL,
-                enabled INTEGER NOT NULL CHECK (enabled IN (0, 1)),
-                registered_at TEXT NOT NULL
-            )"""
-        )
-        connection.execute(
-            """CREATE INDEX IF NOT EXISTS model_profiles_kind_enabled_idx
-                ON model_profiles(analysis_kind, enabled, registered_at DESC)"""
-        )
-        connection.execute(
-            """CREATE TABLE IF NOT EXISTS analysis_run_history (
-                id INTEGER PRIMARY KEY,
-                source_id INTEGER NOT NULL REFERENCES sources(id),
-                sha256 TEXT NOT NULL,
-                profile_key TEXT NOT NULL,
-                status TEXT NOT NULL CHECK (status IN ('succeeded', 'error')),
-                provider TEXT NOT NULL,
-                result_json TEXT,
-                error TEXT,
-                analyzed_at TEXT NOT NULL
-            )"""
-        )
-        connection.execute(
-            """CREATE INDEX IF NOT EXISTS analysis_run_history_source_sha_idx
-                ON analysis_run_history(source_id, sha256, profile_key, analyzed_at DESC)"""
-        )
-        connection.execute("PRAGMA user_version = 9")
-        connection.commit()
-        connection.execute("PRAGMA optimize")
-    except Exception:
-        connection.rollback()
-        raise
-
-
-def migrate_schema_v9_to_v10(connection: sqlite3.Connection) -> None:
-    """Add an artwork-presence axis without invalidating existing classifications."""
-    columns = {
-        str(row[1]) for row in connection.execute("PRAGMA table_info(assets)").fetchall()
-    }
-    connection.execute("BEGIN IMMEDIATE")
-    try:
-        if "artwork_presence" not in columns:
-            connection.execute(
-                "ALTER TABLE assets ADD COLUMN artwork_presence TEXT "
-                "CHECK (artwork_presence IN ('dominant','embedded','absent','unknown'))"
-            )
-        connection.execute(
-            """
-            UPDATE assets SET artwork_presence = CASE
-              WHEN classification_status <> 'classified' THEN 'unknown'
-              WHEN content_type = 'artwork' THEN 'dominant'
-              WHEN content_type IN ('screenshot', 'mixed')
-                AND visual_medium IN ('illustration', 'painting', 'manga', '3d_render')
-                THEN 'embedded'
-              WHEN content_type IN ('photo', 'screenshot', 'document') THEN 'absent'
-              ELSE 'unknown'
-            END
-            WHERE artwork_presence IS NULL
-            """
-        )
-        connection.execute("PRAGMA user_version = 10")
-        connection.commit()
-        connection.execute("PRAGMA optimize")
-    except Exception:
-        connection.rollback()
-        raise
-
-
-def migrate_schema_v10_to_v11(connection: sqlite3.Connection) -> None:
-    """Add the only lightweight human routing override: pure downloaded artwork."""
-    connection.execute("BEGIN IMMEDIATE")
-    try:
-        statements = (
-            """CREATE TABLE IF NOT EXISTS manual_artwork_state (
-                source_id INTEGER NOT NULL REFERENCES sources(id),
-                sha256 TEXT NOT NULL,
-                decision TEXT NOT NULL CHECK (decision IN ('artwork', 'not_artwork')),
-                basis TEXT NOT NULL CHECK (basis IN ('manual', 'accepted_general_model')),
-                definition_version INTEGER NOT NULL,
-                source_model TEXT,
-                source_model_version TEXT,
-                updated_at TEXT NOT NULL,
-                PRIMARY KEY(source_id, sha256)
-            )""",
-            """CREATE TABLE IF NOT EXISTS manual_artwork_history (
-                id INTEGER PRIMARY KEY,
-                source_id INTEGER NOT NULL REFERENCES sources(id),
-                sha256 TEXT NOT NULL,
-                action TEXT NOT NULL CHECK (
-                    action IN ('set_artwork', 'set_not_artwork', 'accept_model', 'cleared')
-                ),
-                before_json TEXT,
-                after_json TEXT,
-                created_at TEXT NOT NULL
-            )""",
-            """CREATE INDEX IF NOT EXISTS manual_artwork_state_source_decision_idx
-                ON manual_artwork_state(source_id, decision, updated_at)""",
-            """CREATE INDEX IF NOT EXISTS manual_artwork_history_source_sha_idx
-                ON manual_artwork_history(source_id, sha256, id)""",
-        )
-        for statement in statements:
-            connection.execute(statement)
-        connection.execute("PRAGMA user_version = 11")
-        connection.commit()
-        connection.execute("PRAGMA optimize")
-    except Exception:
-        connection.rollback()
-        raise
-
-
-def migrate_schema_v11_to_v12(connection: sqlite3.Connection) -> None:
-    """Add conservative EXIF metadata that never includes GPS coordinates."""
-    connection.execute("BEGIN IMMEDIATE")
-    try:
-        statements = (
-            """CREATE TABLE IF NOT EXISTS asset_metadata (
-                source_id INTEGER NOT NULL REFERENCES sources(id),
-                sha256 TEXT NOT NULL,
-                status TEXT NOT NULL CHECK (status IN ('ok', 'unsupported', 'error')),
-                extractor_version INTEGER NOT NULL,
-                taken_at TEXT,
-                camera_make TEXT,
-                camera_model TEXT,
-                lens_model TEXT,
-                software TEXT,
-                orientation INTEGER,
-                width INTEGER,
-                height INTEGER,
-                focal_length REAL,
-                f_number REAL,
-                exposure_time REAL,
-                iso INTEGER,
-                error TEXT,
-                extracted_at TEXT NOT NULL,
-                PRIMARY KEY(source_id, sha256)
-            )""",
-            """CREATE INDEX IF NOT EXISTS asset_metadata_source_status_idx
-                ON asset_metadata(source_id, status, extracted_at)""",
-        )
-        for statement in statements:
-            connection.execute(statement)
-        connection.execute("PRAGMA user_version = 12")
-        connection.commit()
-        connection.execute("PRAGMA optimize")
-    except Exception:
-        connection.rollback()
-        raise
-
-
-def migrate_schema_v12_to_v13(connection: sqlite3.Connection) -> None:
-    """Add perceptual hash candidates; grouping stays read-only and manual."""
-    connection.execute("BEGIN IMMEDIATE")
-    try:
-        statements = (
-            """CREATE TABLE IF NOT EXISTS perceptual_hashes (
-                source_id INTEGER NOT NULL REFERENCES sources(id),
-                sha256 TEXT NOT NULL,
-                algorithm TEXT NOT NULL,
-                hash_bits INTEGER NOT NULL,
-                hash_hex TEXT NOT NULL,
-                computed_at TEXT NOT NULL,
-                PRIMARY KEY(source_id, sha256, algorithm)
-            )""",
-            """CREATE INDEX IF NOT EXISTS perceptual_hashes_source_algorithm_idx
-                ON perceptual_hashes(source_id, algorithm)""",
-        )
-        for statement in statements:
-            connection.execute(statement)
-        connection.execute("PRAGMA user_version = 13")
-        connection.commit()
-        connection.execute("PRAGMA optimize")
-    except Exception:
-        connection.rollback()
-        raise
-
-
-def migrate_schema_v13_to_v14(connection: sqlite3.Connection) -> None:
-    """Add explicitly executed archive batches with per-item undo."""
-    connection.execute("BEGIN IMMEDIATE")
-    try:
-        statements = (
-            """CREATE TABLE IF NOT EXISTS archive_batches (
-                id INTEGER PRIMARY KEY,
-                source_id INTEGER NOT NULL REFERENCES sources(id),
-                name TEXT NOT NULL,
-                archive_root TEXT NOT NULL,
-                archive_root_display TEXT,
-                status TEXT NOT NULL CHECK (
-                    status IN ('draft', 'executing', 'completed', 'failed', 'restored')
-                ) DEFAULT 'draft',
-                note TEXT,
-                created_at TEXT NOT NULL,
-                updated_at TEXT NOT NULL,
-                executed_at TEXT,
-                UNIQUE(source_id, archive_root, name)
-            )""",
-            """CREATE TABLE IF NOT EXISTS archive_items (
-                id INTEGER PRIMARY KEY,
-                batch_id INTEGER NOT NULL REFERENCES archive_batches(id),
-                source_id INTEGER NOT NULL REFERENCES sources(id),
-                sha256 TEXT NOT NULL,
-                original_relative_path TEXT NOT NULL,
-                size_bytes INTEGER,
-                state TEXT NOT NULL CHECK (
-                    state IN ('pending', 'archived', 'restored', 'failed')
-                ) DEFAULT 'pending',
-                error TEXT,
-                archived_at TEXT,
-                restored_at TEXT,
-                UNIQUE(batch_id, sha256, original_relative_path)
-            )""",
-            """CREATE INDEX IF NOT EXISTS archive_items_batch_state_idx
-                ON archive_items(batch_id, state, id)""",
-            """CREATE TABLE IF NOT EXISTS archive_history (
-                id INTEGER PRIMARY KEY,
-                source_id INTEGER NOT NULL REFERENCES sources(id),
-                batch_id INTEGER NOT NULL,
-                item_id INTEGER,
-                action TEXT NOT NULL,
-                detail_json TEXT,
-                created_at TEXT NOT NULL
-            )""",
-            """CREATE INDEX IF NOT EXISTS archive_history_batch_idx
-                ON archive_history(batch_id, id)""",
-        )
-        for statement in statements:
-            connection.execute(statement)
-        connection.execute("PRAGMA user_version = 14")
-        connection.commit()
-        connection.execute("PRAGMA optimize")
-    except Exception:
-        connection.rollback()
-        raise
-
-
-def migrate_schema_v14_to_v15(connection: sqlite3.Connection) -> None:
-    """Ignore archived SHA-256 content whenever it reappears in any library."""
-    connection.execute("BEGIN IMMEDIATE")
-    try:
-        connection.execute(
-            """CREATE TABLE IF NOT EXISTS ignored_contents (
-                sha256 TEXT PRIMARY KEY,
-                reason TEXT NOT NULL,
-                batch_id INTEGER,
-                created_at TEXT NOT NULL
-            )"""
-        )
-        connection.execute(
-            """INSERT OR IGNORE INTO ignored_contents(sha256, reason, batch_id, created_at)
-               SELECT sha256, 'archived', MIN(batch_id), COALESCE(MIN(archived_at), '')
-               FROM archive_items WHERE state = 'archived' GROUP BY sha256"""
-        )
-        connection.execute("PRAGMA user_version = 15")
-        connection.commit()
-        connection.execute("PRAGMA optimize")
-    except Exception:
-        connection.rollback()
-        raise
-
-
-def migrate_schema_v15_to_v16(connection: sqlite3.Connection) -> None:
-    """Add archive categories; existing artwork batches stay artwork."""
-    connection.execute("BEGIN IMMEDIATE")
-    try:
-        columns = {
-            str(row[1]) for row in connection.execute("PRAGMA table_info(archive_batches)")
-        }
-        if "category" not in columns:
-            connection.execute(
-                "ALTER TABLE archive_batches ADD COLUMN category TEXT NOT NULL DEFAULT 'artwork'"
-            )
-        connection.execute("PRAGMA user_version = 16")
-        connection.commit()
-        connection.execute("PRAGMA optimize")
-    except Exception:
-        connection.rollback()
-        raise
-
-
-def migrate_schema_v16_to_v17(connection: sqlite3.Connection) -> None:
-    """Add the manual privacy tag for self-shot photos."""
-    connection.execute("BEGIN IMMEDIATE")
-    try:
-        statements = (
-            """CREATE TABLE IF NOT EXISTS manual_privacy_state (
-                source_id INTEGER NOT NULL REFERENCES sources(id),
-                sha256 TEXT NOT NULL,
-                tag TEXT NOT NULL CHECK (tag IN ('private_self')),
-                basis TEXT NOT NULL CHECK (basis IN ('manual')),
-                updated_at TEXT NOT NULL,
-                PRIMARY KEY(source_id, sha256)
-            )""",
-            """CREATE TABLE IF NOT EXISTS manual_privacy_history (
-                id INTEGER PRIMARY KEY,
-                source_id INTEGER NOT NULL REFERENCES sources(id),
-                sha256 TEXT NOT NULL,
-                action TEXT NOT NULL CHECK (action IN ('set_private_self', 'cleared')),
-                before_json TEXT,
-                after_json TEXT,
-                created_at TEXT NOT NULL
-            )""",
-            """CREATE INDEX IF NOT EXISTS manual_privacy_history_source_sha_idx
-                ON manual_privacy_history(source_id, sha256, id)""",
-        )
-        for statement in statements:
-            connection.execute(statement)
-        connection.execute("PRAGMA user_version = 17")
-        connection.commit()
-        connection.execute("PRAGMA optimize")
-    except Exception:
-        connection.rollback()
-        raise
-
-
-def migrate_schema_v17_to_v18(connection: sqlite3.Connection) -> None:
-    """Add the manual main-category / work-status axis and its independent history."""
-    connection.execute("BEGIN IMMEDIATE")
-    try:
-        statements = (
-            """CREATE TABLE IF NOT EXISTS organization_state (
-                source_id INTEGER NOT NULL REFERENCES sources(id),
-                sha256 TEXT NOT NULL,
-                category TEXT CHECK (
-                    category IS NULL OR category IN
-                    ('photo', 'artwork', 'screenshot', 'document', 'figure', 'other')
-                ),
-                status TEXT NOT NULL CHECK (status IN ('pending', 'done', 'deferred')),
-                basis TEXT CHECK (basis IS NULL OR basis IN ('manual', 'accepted_model')),
-                note TEXT,
-                updated_at TEXT NOT NULL,
-                PRIMARY KEY(source_id, sha256)
-            )""",
-            """CREATE TABLE IF NOT EXISTS organization_history (
-                id INTEGER PRIMARY KEY,
-                source_id INTEGER NOT NULL REFERENCES sources(id),
-                sha256 TEXT NOT NULL,
-                action TEXT NOT NULL CHECK (
-                    action IN ('categorize_complete', 'complete', 'defer', 'reopen', 'undo')
-                ),
-                before_json TEXT,
-                after_json TEXT,
-                created_at TEXT NOT NULL
-            )""",
-            """CREATE INDEX IF NOT EXISTS organization_history_source_sha_idx
-                ON organization_history(source_id, sha256, id)""",
-        )
-        for statement in statements:
-            connection.execute(statement)
-        connection.execute("PRAGMA user_version = 18")
-        connection.commit()
-        connection.execute("PRAGMA optimize")
-    except Exception:
-        connection.rollback()
-        raise
-
-
-def migrate_schema_v18_to_v19(connection: sqlite3.Connection) -> None:
-    """Add an independent per-content personal memory note.
-
-    The note is keyed by source + content SHA so duplicate paths share one
-    memory. It never marks a file as classified, changes model evidence or
-    writes back to the original image.
-    """
-    connection.execute("BEGIN IMMEDIATE")
-    try:
-        connection.execute(
-            """CREATE TABLE IF NOT EXISTS memory_notes (
-                source_id INTEGER NOT NULL REFERENCES sources(id),
-                sha256 TEXT NOT NULL,
-                note TEXT NOT NULL,
-                revision INTEGER NOT NULL DEFAULT 1,
-                created_at TEXT NOT NULL,
-                updated_at TEXT NOT NULL,
-                PRIMARY KEY(source_id, sha256)
-            )"""
-        )
-        connection.execute("PRAGMA user_version = 19")
-        connection.commit()
-        connection.execute("PRAGMA optimize")
-    except Exception:
-        connection.rollback()
-        raise
-
-
-def migrate_schema_v19_to_v20(connection: sqlite3.Connection) -> None:
-    """Expand the category constraint while retaining manual decisions."""
-    connection.execute("BEGIN IMMEDIATE")
-    try:
-        # A second process may have finished the migration while we waited for the lock.
-        if connection.execute("PRAGMA user_version").fetchone()[0] == 19:
-            connection.execute(_ORGANIZATION_STATE_SQL.format(
-                table="organization_state_v20", categories=_MAIN_CATEGORY_VALUES_SQL,
-            ))
-            connection.execute("""
-                INSERT INTO organization_state_v20
-                    (source_id, sha256, category, status, basis, note, updated_at)
-                SELECT source_id, sha256, category, status, basis, note, updated_at
-                FROM organization_state
-            """)
-            connection.execute("DROP TABLE organization_state")
-            connection.execute("ALTER TABLE organization_state_v20 RENAME TO organization_state")
-            connection.execute("PRAGMA user_version = 20")
-        connection.commit()
-    except Exception:
-        connection.rollback()
-        raise
-
-
-def migrate_schema_v20_to_v21(connection: sqlite3.Connection) -> None:
-    """Add offline GPS & reverse-geocoded location columns to asset_metadata."""
-    connection.execute("BEGIN IMMEDIATE")
-    try:
-        if connection.execute("PRAGMA user_version").fetchone()[0] == 20:
-            existing = {
-                str(row[1]) for row in connection.execute("PRAGMA table_info(asset_metadata)")
-            }
-            additions = (
-                ("gps_lat", "REAL"),
-                ("gps_lon", "REAL"),
-                ("gps_alt", "REAL"),
-                ("country_code", "TEXT"),
-                ("country_name", "TEXT"),
-                ("admin1", "TEXT"),
-                ("city", "TEXT"),
-                ("location_label", "TEXT"),
-            )
-            for col_name, col_type in additions:
-                if col_name not in existing:
-                    connection.execute(
-                        f"ALTER TABLE asset_metadata ADD COLUMN {col_name} {col_type}"
-                    )
-            connection.execute(
-                """CREATE INDEX IF NOT EXISTS asset_metadata_location_idx
-                   ON asset_metadata(source_id, country_code, admin1, city)"""
-            )
-            connection.execute("PRAGMA user_version = 21")
-        connection.commit()
-    except Exception:
-        connection.rollback()
-        raise
-
-
-def migrate_schema_v21_to_v22(connection: sqlite3.Connection) -> None:
-    """Add video duration metadata and Apple Live Photo pairing table."""
-    connection.execute("BEGIN IMMEDIATE")
-    try:
-        if connection.execute("PRAGMA user_version").fetchone()[0] == 21:
-            existing = {
-                str(row[1]) for row in connection.execute("PRAGMA table_info(asset_metadata)")
-            }
-            if "duration_seconds" not in existing:
-                connection.execute("ALTER TABLE asset_metadata ADD COLUMN duration_seconds REAL")
-            connection.execute(
-                """CREATE TABLE IF NOT EXISTS live_photo_pairs (
-                    source_id INTEGER NOT NULL REFERENCES sources(id),
-                    photo_sha256 TEXT NOT NULL,
-                    video_sha256 TEXT NOT NULL,
-                    paired_at TEXT NOT NULL,
-                    PRIMARY KEY(source_id, photo_sha256)
-                )"""
-            )
-            connection.execute(
-                """CREATE INDEX IF NOT EXISTS live_photo_pairs_video_idx
-                   ON live_photo_pairs(source_id, video_sha256)"""
-            )
-            connection.execute("PRAGMA user_version = 22")
-        connection.commit()
-    except Exception:
-        connection.rollback()
-        raise
-
-
-def migrate_schema_v22_to_v23(connection: sqlite3.Connection) -> None:
-    """Add Apple Photos source_app provenance column to asset_metadata."""
-    connection.execute("BEGIN IMMEDIATE")
-    try:
-        if connection.execute("PRAGMA user_version").fetchone()[0] == 22:
-            existing = {
-                str(row[1]) for row in connection.execute("PRAGMA table_info(asset_metadata)")
-            }
-            if "source_app" not in existing:
-                connection.execute("ALTER TABLE asset_metadata ADD COLUMN source_app TEXT")
-            connection.execute(
-                """CREATE INDEX IF NOT EXISTS asset_metadata_source_app_idx
-                   ON asset_metadata(source_id, source_app)"""
-            )
-            connection.execute("PRAGMA user_version = 23")
-        connection.commit()
-    except Exception:
-        connection.rollback()
-        raise
-
-
-def migrate_schema_v23_to_v24(connection: sqlite3.Connection) -> None:
-    """Expand the asset state constraint while preserving existing rows and indexes."""
-    with connection:
-        connection.execute("BEGIN IMMEDIATE")
-        if connection.execute("PRAGMA user_version").fetchone()[0] != 23:
-            return
-        assets = connection.execute("SELECT sql FROM sqlite_master WHERE name='assets'").fetchone()
-        old_states = "'active', 'missing'"
-        if assets and old_states + ")" in assets[0]:
-            relations = connection.execute("""
-                SELECT sql FROM sqlite_master WHERE tbl_name='assets'
-                AND type IN ('index', 'trigger') AND sql IS NOT NULL
-            """).fetchall()
-            fields = list(connection.execute("PRAGMA table_info(assets)"))
-            columns = ", ".join('"' + col[1].replace('"', '""') + '"' for col in fields)
-            sql = re.sub(r"^CREATE TABLE\s+[^ (]+", "CREATE TABLE assets_v24", assets[0], count=1)
-            connection.execute(sql.replace(old_states + ")", old_states + ", 'trashed')"))
-            connection.execute(f"INSERT INTO assets_v24 ({columns}) SELECT {columns} FROM assets")
-            connection.execute("DROP TABLE assets")
-            connection.execute("ALTER TABLE assets_v24 RENAME TO assets")
-            for (sql,) in relations:
-                connection.execute(sql)
-        connection.execute("PRAGMA user_version = 24")
-
-
 def _create_transfer_tables(connection):
     for sql in _LIBRARY_TRANSFER_SCHEMA:
         connection.execute(sql)
-
-
-def _upgrade_pattern_manual_versions(connection):
-    # Early v28 catalogs tracked manual changes in the general privacy counter.
-    columns = {row[1] for row in connection.execute("PRAGMA table_info(pattern_source_versions)")}
-    if "manual" not in columns:
-        connection.execute("ALTER TABLE pattern_source_versions ADD COLUMN manual INTEGER NOT NULL DEFAULT 0")
-    for event in ("INSERT", "UPDATE", "DELETE"):
-        connection.execute(f"DROP TRIGGER IF EXISTS pattern_version_manual_privacy_state_privacy_{event}")
 
 
 def _create_pattern_versions(connection):
@@ -1779,44 +931,6 @@ def _create_pattern_tables(connection):
         connection.execute(sql)
 
 
-def migrate_schema_v24_to_v25(connection, ocr_index_path=None):
-    with connection:
-        connection.execute("BEGIN IMMEDIATE")
-        if connection.execute("PRAGMA user_version").fetchone()[0] != 24:
-            return
-        columns = {row[1] for row in connection.execute("PRAGMA table_info(pattern_templates)")}
-        if "sub_scope" in columns:
-            from pattern_templates import migrate_samples
-            from ocr_semantic_index import DEFAULT_INDEX_DB
-
-            names = {}
-            for _, source_id, name in connection.execute("""
-                SELECT id, source_id, name FROM pattern_templates WHERE parent_id IS NULL AND sub_scope=''
-            """):
-                names.setdefault(source_id, set()).add(name)
-            for template_id, source_id, name, scope in connection.execute("""
-                SELECT id, source_id, name, sub_scope FROM pattern_templates
-                WHERE parent_id IS NULL AND sub_scope<>'' ORDER BY id
-            """).fetchall():
-                used = names.setdefault(source_id, set())
-                updated = name
-                if name in used:
-                    updated = f"{name}（{scope} 旧）"
-                    suffix = 2
-                    while updated in used:
-                        updated = f"{name}（{scope} 旧 {suffix}）"
-                        suffix += 1
-                    connection.execute("UPDATE pattern_templates SET name=? WHERE id=?", (updated, template_id))
-                used.add(updated)
-            connection.execute("DROP INDEX IF EXISTS pattern_scope")
-            connection.execute("ALTER TABLE pattern_templates DROP COLUMN sub_scope")
-            _create_pattern_tables(connection)
-            migrate_samples(connection, ocr_index_path or DEFAULT_INDEX_DB)
-        else:
-            _create_pattern_tables(connection)
-        connection.execute("PRAGMA user_version = 25")
-
-
 def derive_artwork_presence(content_type: str, visual_medium: str) -> str:
     """Derive a conservative catalog axis; future human/model evidence may override it."""
     if content_type == "artwork":
@@ -1870,13 +984,14 @@ CoverRank = tuple[bool, bool, bool, float, str]
 
 def cover_candidate_ranks(
     connection: sqlite3.Connection, source_id: int, shas: Iterable[str], *, check_safety: bool = True,
+    visual_rating: bool = False,
 ) -> dict[str, CoverRank]:
     """Rank eligible content by safety, photo type, sharpness, score, and SHA."""
     candidates = sorted(set(shas))
     if not candidates:
         return {}
     analyses = {"aesthetic": "aesthetic_quality"}
-    if check_safety:
+    if check_safety and not visual_rating:
         analyses.update({
             "marqo": "nsfw_image_classifier",
             "blue_eye": "nsfw_blue_eye_classifier",
@@ -1916,13 +1031,15 @@ def cover_candidate_ranks(
                        WHERE value NOT IN ('', 'none', 'None')
                    )
                ) END""" if check_safety else "0"
+    if check_safety and visual_rating:
+        unsafe = f"({visual_risk_sql('c')}) > 0 OR ({ocr_privacy_sql('c')})"
     manual_privacy = (
         "LEFT JOIN manual_privacy_state mp ON mp.source_id = :source AND mp.sha256 = c.sha256"
-        if check_safety else ""
+        if check_safety and not visual_rating else ""
     )
     rows = connection.execute(
         f"""WITH candidates AS (
-            SELECT requested.value AS sha256,
+            SELECT :source AS source_id, requested.value AS sha256,
                    MAX(COALESCE(a.content_type = 'photo', 0)) AS is_photo,
                    MAX(COALESCE(a.sensitivity, '') NOT IN ('', 'normal', 'unknown')) AS is_sensitive
             FROM json_each(:shas) requested
@@ -1947,6 +1064,7 @@ def cover_candidate_ranks(
 
 def best_cover_ranks(
     connection: sqlite3.Connection, source_id: int, groups: dict[str, list[str]],
+    *, visual_rating: bool = False,
 ) -> dict[str, CoverRank]:
     """Find each group's first safe cover in rank order or use its best unsafe cover."""
     visual_ranks = cover_candidate_ranks(
@@ -1965,6 +1083,7 @@ def best_cover_ranks(
         batches = {key: group[offset:offset + batch_size] for key, group in remaining.items()}
         ranks = cover_candidate_ranks(
             connection, source_id, (sha for batch in batches.values() for sha in batch),
+            visual_rating=visual_rating,
         )
         for key, batch in batches.items():
             candidate = min(ranks[sha] for sha in batch)
@@ -2317,9 +1436,16 @@ def analyzed_or_unsupported_condition(content_alias: str, asset_alias: str) -> s
 def organization_counts(
     connection: sqlite3.Connection, source_id: int, scope: str = "all",
     classification: str = "", *, space: str = "all", include_covers: bool = True,
+    visual_rating: bool = False, visible_hashes=None,
 ) -> dict[str, Any]:
     """Main-category and work-status counts for the album entry points."""
-    where_sql = organization_scope_condition(scope) + " AND " + space_filter_sql(space, "q")
+    parameters = [source_id, source_id]
+    where_sql = organization_scope_condition(scope)
+    if visible_hashes is None:
+        where_sql += " AND " + space_filter_sql(space, "q")
+    else:
+        where_sql += " AND q.sha256 IN (SELECT value FROM json_each(?))"
+        parameters.append(json.dumps(visible_hashes))
     if classification:
         classification = normalize_classification_scope(classification)
         if classification == "uncategorized":
@@ -2336,7 +1462,7 @@ def organization_counts(
                    {candidates_sql} AS cover_candidates
             FROM ({ORGANIZATION_PROJECTION_SQL}) q WHERE {where_sql}
             GROUP BY q.category, q.category_source, q.status""",
-        (source_id, source_id),
+        parameters,
     ).fetchall()
     category_totals = {key: 0 for key in MAIN_CATEGORIES}
     status_totals = {key: 0 for key in ORGANIZATION_STATUSES}
@@ -2358,7 +1484,7 @@ def organization_counts(
         if source == "manual":
             manual_category_counts[category] = manual_category_counts.get(category, 0) + count
     uncategorized_total = status_totals.get("pending", 0) + status_totals.get("deferred", 0)
-    category_covers = best_cover_ranks(connection, source_id, category_candidates)
+    category_covers = best_cover_ranks(connection, source_id, category_candidates, visual_rating=visual_rating)
     return {
         "scope": scope,
         "classification": classification or "all",
@@ -2505,7 +1631,8 @@ def iter_source_files(source: Path) -> Iterable[Path]:
     for current, directory_names, file_names in os.walk(source, followlinks=False, onerror=fail):
         current_path = Path(current)
         for name in directory_names:
-            if (current_path / name).is_symlink():
+            child = current_path / name
+            if child.is_symlink() or (hasattr(child, "is_junction") and child.is_junction()):
                 raise ValueError(f"source contains a symbolic link: {current_path / name}")
         for name in file_names:
             path = current_path / name
@@ -2515,11 +1642,15 @@ def iter_source_files(source: Path) -> Iterable[Path]:
                 yield path
 
 
-def scan_files(source: Path, directory: Path):
+def scan_files(source: Path, directory: Path, *, stream=False):
+    windows_mount = re.match(r"^/mnt/[a-z]/", str(directory))
     try:
-        paths = sorted(iter_source_files(directory), key=lambda item: item.as_posix().casefold())
+        paths = iter_source_files(directory)
+        # Finish enumeration before falling back to a Windows inventory on WSL.
+        if not stream or windows_mount:
+            paths = sorted(paths, key=lambda item: item.as_posix().casefold())
     except OSError:
-        if not re.match(r"^/mnt/[a-z]/", str(directory)):
+        if not windows_mount:
             raise
         from windows_scan import inventory
 
@@ -2529,14 +1660,14 @@ def scan_files(source: Path, directory: Path):
             relative = path.relative_to(source).as_posix()
             if entry["sha256"]:
                 mtime_ns = (entry["ticks"] - 621355968000000000) * 100
-                yield path, relative, entry["size"], mtime_ns, entry["sha256"]
+                yield path, relative, entry["size"], mtime_ns, entry["sha256"], None
             else:
                 stat = path.stat()
-                yield path, relative, stat.st_size, stat.st_mtime_ns, None
+                yield path, relative, stat.st_size, stat.st_mtime_ns, None, stat
         return
     for path in paths:
         stat = path.stat()
-        yield path, path.relative_to(source).as_posix(), stat.st_size, stat.st_mtime_ns, None
+        yield path, path.relative_to(source).as_posix(), stat.st_size, stat.st_mtime_ns, None, stat
 
 
 def hash_file(path: Path) -> str:
@@ -2778,6 +1909,7 @@ def command_scan(arguments: argparse.Namespace) -> dict[str, Any]:
         path_filter = " AND relative_path COLLATE BINARY >= ? AND relative_path COLLATE BINARY < ?"
         path_parameters = paths_below(sub_scope)
     now = utc_now()
+    published_run = None
     try:
         def scan_state():
             source_row = connection.execute("SELECT id, linux_root FROM sources WHERE identity = ?",
@@ -2811,11 +1943,36 @@ def command_scan(arguments: argparse.Namespace) -> dict[str, Any]:
         observations = []
         counts = {"files": 0, "supported": 0, "new": 0, "changed": 0, "unchanged": 0, "ignored": 0, "transferred": 0}
         limit = getattr(arguments, "limit", 0)
-        report_progress = os.environ.get("IMAGE_LIBRARY_INGEST_SCAN") == "1"
+        progressive = bool(expected and initial_source and not existing and not limit
+                           and Path(initial_source["linux_root"]) == source)
+        if progressive:
+            from video_frames import VIDEO_EXTENSIONS
+        report_progress = progressive or os.environ.get("IMAGE_LIBRARY_INGEST_SCAN") == "1"
         if report_progress:
             import timing_events
+
+        def begin_batch():
+            connection.execute("BEGIN IMMEDIATE")
+            if sub_scope:
+                resolve_directory(source, sub_scope)
+            if scan_state() != (initial_source, existing, ignored_hashes, transferred_hashes):
+                raise RuntimeError("Catalog changed during enumeration; retry the scan")
+            if published_run is not None:
+                return initial_source["id"], published_run
+            source_id = ensure_source(connection, arguments.source_identity, source)
+            cursor = connection.execute(
+                "INSERT INTO scan_runs(source_id, started_at, status) VALUES (?, ?, 'running')",
+                (source_id, now),
+            )
+            return source_id, int(cursor.lastrowid)
+
+        # Grow batches geometrically to keep the total cost of snapshot checks linear.
+        batch_size = 16
         checked = 0
-        for path, relative_path, size_bytes, mtime_ns, native_hash in scan_files(source, directory):
+        verify_content = getattr(arguments, "verify_content", False)
+        scan_root = directory.stat()
+        for path, relative_path, size_bytes, mtime_ns, native_hash, before in scan_files(
+                source, directory, stream=progressive):
             checked += 1
             if report_progress and checked % 128 == 0:
                 timing_events.progress(checked)
@@ -2826,15 +1983,28 @@ def command_scan(arguments: argparse.Namespace) -> dict[str, Any]:
                     counts["transferred"] += 1
                 continue
             same_metadata = (
-                previous is not None
+                not verify_content and previous is not None
+                and previous["state"] == "active"
                 and int(previous["size_bytes"]) == size_bytes
                 and int(previous["mtime_ns"]) == mtime_ns
             )
-            if limit and same_metadata and previous["state"] == "active" and previous["sha256"] not in transferred_hashes:
+            if limit and same_metadata and previous["sha256"] not in transferred_hashes:
                 continue
             if limit and counts["files"] - counts["ignored"] - counts["transferred"] >= limit:
                 break
-            digest = previous["sha256"] if same_metadata else native_hash or hash_file(path)
+            if same_metadata:
+                digest = previous["sha256"]
+            elif native_hash:
+                digest = native_hash
+            else:
+                # Windows OFFLINE / RECALL_ON_OPEN / RECALL_ON_DATA_ACCESS.
+                if getattr(before, "st_file_attributes", 0) & (0x1000 | 0x40000 | 0x400000):
+                    raise ValueError("发现还没下载到本机的文件，请先同步到本地再扫描")
+                digest = hash_file(path)
+                after = path.stat()
+                if (not os.path.samestat(before, after) or after.st_size != size_bytes
+                        or after.st_mtime_ns != mtime_ns or path.is_symlink()):
+                    raise ValueError("扫描时文件发生变化，请等同步完成后再扫描")
             extension = path.suffix.lower()
             media_kind = "image" if extension in IMAGE_EXTENSIONS else "other"
             classifier_supported = int(extension in SUPPORTED_VISION_EXTENSIONS)
@@ -2850,18 +2020,27 @@ def command_scan(arguments: argparse.Namespace) -> dict[str, Any]:
 
             observations.append((previous, relative_path, size_bytes, mtime_ns, digest,
                                  extension, media_kind, classifier_supported))
+            if progressive:
+                if published_run is None:
+                    if media_kind != "image" and extension not in VIDEO_EXTENSIONS:
+                        continue
+                elif len(observations) < batch_size:
+                    continue
+                source_id, run_id = begin_batch()
+                for _, name, size, modified, sha, *_ in observations:
+                    insert_asset(connection, source_id, name, sha, size, modified, now, run_id)
+                counts["new"] += len(observations)
+                connection.execute("UPDATE scan_runs SET file_count=?, new_count=? WHERE id=?",
+                                   (counts["files"], counts["new"], run_id))
+                existing = scan_state()[1]
+                connection.commit()
+                if published_run is not None:
+                    batch_size *= 4
+                published_run = run_id
+                observations.clear()
+                timing_events.progress(checked, written=counts["new"])
 
-        connection.execute("BEGIN IMMEDIATE")
-        if sub_scope:
-            resolve_directory(source, sub_scope)
-        if scan_state() != (initial_source, existing, ignored_hashes, transferred_hashes):
-            raise RuntimeError("Catalog changed during enumeration; retry the scan")
-        source_id = ensure_source(connection, arguments.source_identity, source)
-        cursor = connection.execute(
-            "INSERT INTO scan_runs(source_id, started_at, status) VALUES (?, ?, 'running')",
-            (source_id, now),
-        )
-        run_id = int(cursor.lastrowid)
+        source_id, run_id = begin_batch()
         for (previous, relative_path, size_bytes, mtime_ns, digest,
              extension, media_kind, classifier_supported) in observations:
             if previous is None:
@@ -2919,6 +2098,11 @@ def command_scan(arguments: argparse.Namespace) -> dict[str, Any]:
                     ),
                 )
 
+        # An empty mount point can still be a perfectly readable directory.
+        if not os.path.samestat(scan_root, directory.stat()):
+            raise ValueError("扫描时图库目录发生变化，请检查硬盘或网络连接")
+        if not checked and not limit and any(row["state"] == "active" for row in existing.values()):
+            raise ValueError("原来有文件的目录现在为空，已保留上次记录。请检查硬盘或网络连接")
         # A bounded scan has not refreshed every existing row's last-seen marker.
         missing_count = 0 if limit else int(
             connection.execute(
@@ -2981,6 +2165,10 @@ def command_scan(arguments: argparse.Namespace) -> dict[str, Any]:
         }
     except Exception:
         connection.rollback()
+        if published_run is not None:
+            with connection:
+                connection.execute("UPDATE scan_runs SET completed_at=?, status='error' WHERE id=? AND status='running'",
+                                   (utc_now(), published_run))
         raise
     finally:
         connection.close()
@@ -3629,6 +2817,7 @@ def build_parser() -> argparse.ArgumentParser:
     scan.add_argument("--source", required=True)
     scan.add_argument("--source-identity", required=True)
     scan.add_argument("--limit", type=int, default=0)
+    scan.add_argument("--verify-content", action="store_true")
     scan.add_argument("--sub-scope", default="")
     scan.set_defaults(handler=command_scan)
 

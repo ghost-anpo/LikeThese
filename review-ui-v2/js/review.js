@@ -1,17 +1,24 @@
 import { api, cancel, latest, mediaURL, thumbnail, url } from './api.js';
 import { $, button, fileName, node, ocrClue, protectedItem, run, toast } from './dom.js';
-import { prefs, ratings, route } from './state.js';
+import { prefs, route } from './state.js';
 
 const host = $('review-workbench');
-const queueLabels = { open: '待复核', deferred: '暂缓', completed: '已完成' };
+const queueLabels = { open: '待复核', deferred: '暂缓', completed: '已完成', compare: '模型对比' };
 const modelLabels = { nsfw_blue_eye_classifier: 'Blue-Eye', wd_tagger: 'WD', nsfw_image_classifier: 'Marqo' };
 const voteLabels = { safe: '安全', suggestive: '轻微', explicit: '高风险', general: '安全', sensitive: '轻微', questionable: '高风险', sfw: '安全', nsfw: '敏感' };
+const comparisonOrder = ['blue-eye', 'wd-tagger', 'marqo'];
+const comparisonRules = { any: '任一判敏感', majority: '过半判敏感', all: '全都判敏感' };
 const pageSize = 24;
 let queue = 'open';
 let mode = 'single';
 let index = 0;
 let page;
 let batch;
+let comparison;
+let ratingModels = [];
+let checkedModels;
+let voteRule = 'any';
+let votePattern = '';
 let category = '';
 let batchOffset = 0;
 let excluded = new Set();
@@ -29,6 +36,10 @@ const current = () => page?.items[index - page.offset];
 const protectedMedia = (item) => prefs.shield && protectedItem(item);
 const action = (label, fn, className = 'cap-btn') => button(label, () => run(fn), className);
 const post = (path, body) => api(path, { method: 'POST', body });
+const comparing = () => queue === 'compare' && !votePattern;
+const batchMode = () => queue !== 'compare' && mode === 'batch';
+const checkedRatings = () => ratingModels.filter(({ id }) => checkedModels.has(id));
+const modelName = ({ id, name }) => id === 'wd-tagger' ? 'WD' : name;
 
 function suggestion(item) {
   const key = item.organization?.category || item.standard?.contentType || item.model?.contentType;
@@ -37,8 +48,9 @@ function suggestion(item) {
 }
 
 function switchQueue(next) {
-  if (saving || queue === next) return;
+  if (saving || (queue === next && !votePattern)) return;
   queue = next;
+  votePattern = '';
   category = '';
   batchOffset = 0;
   return fetchReview(0);
@@ -67,15 +79,31 @@ async function fetchReview(target = index) {
   loading = true;
   page = null;
   batch = null;
+  comparison = null;
   render();
   try {
     const data = await latest('review', async (signal) => {
-      if (mode === 'batch') {
+      if (comparing()) {
+        const { groups } = await api('/api/plugins', { signal });
+        const plugins = groups.find(({ capability }) => capability === 'rating').plugins;
+        const models = [
+          ...comparisonOrder.flatMap((id) => plugins.filter((plugin) => plugin.id === id)),
+          ...plugins.filter(({ id }) => !comparisonOrder.includes(id))
+        ];
+        const checked = checkedModels ?? new Set(models.map(({ id }) => id));
+        const ids = models.filter(({ id }) => checked.has(id)).map(({ id }) => id);
+        const result = await api(url('/api/rating-compare', { models: ids.join(','), rule: voteRule }), { signal });
+        return { models, checked, result };
+      }
+      if (batchMode()) {
         return api(url('/api/review/batch-suggestions', {
           queue, category, offset: batchOffset, rating: route.rating, limit: pageSize
         }), { signal });
       }
-      const request = (offset) => api(url('/api/items', { queue, rating: route.rating, offset, limit: pageSize }), { signal });
+      const params = votePattern
+        ? { votes: checkedRatings().map(({ id }) => id).join(','), pattern: votePattern }
+        : { queue, rating: route.rating };
+      const request = (offset) => api(url('/api/items', { ...params, offset, limit: pageSize }), { signal });
       let result = await request(Math.floor(target / pageSize) * pageSize);
       if (target >= result.total && result.total > 0) {
         target = result.total - 1;
@@ -84,7 +112,11 @@ async function fetchReview(target = index) {
       return result;
     });
     if (!data || ticket !== generation) return;
-    if (mode === 'batch') {
+    if (comparing()) {
+      ratingModels = data.models;
+      checkedModels = data.checked;
+      comparison = data.result;
+    } else if (batchMode()) {
       batch = data;
       category = data.selectedCategory || '';
       excluded = new Set();
@@ -125,6 +157,15 @@ function media(item) {
 function evidence(item) {
   const panel = node('div', 'work-card review-decisions');
   const masked = hideDuringSave || (protectedMedia(item) && !revealed);
+  if (votePattern) {
+    panel.append(node('h3', '', masked ? '已遮挡的图片' : fileName(item) || '图片'));
+    if (ocrClue(item)) panel.append(node('p', 'work-muted', '文字里可能有隐私'));
+    const decisions = node('div', 'work-actions');
+    decisions.append(action('S 标安全', () => decide('normal')), action('H 标私密', () => decide('nsfw')),
+      action('U 撤回', undoReview));
+    panel.append(decisions);
+    return panel;
+  }
   panel.append(node('h3', '', masked ? '已遮挡的图片' : fileName(item) || '图片'),
     node('p', 'work-muted', '模型建议 · ' + (suggestion(item)?.label || '待确认')));
   const signals = node('div', 'review-evidence');
@@ -226,13 +267,121 @@ function renderBatch() {
   update();
 }
 
+function patternLabel(pattern, models) {
+  return pattern.split(',').map((vote, index) =>
+    modelName(models[index]) + (vote === '1' ? ' 敏感' : ' 安全')).join(' · ');
+}
+
+function compareTable(headings) {
+  const table = node('table');
+  const header = table.createTHead().insertRow();
+  for (const heading of headings) {
+    const cell = node('th', '', heading);
+    cell.scope = 'col';
+    header.append(cell);
+  }
+  return { table, body: table.createTBody() };
+}
+
+async function adoptRatingModels(models) {
+  saving = true;
+  render();
+  try {
+    const { ids } = await post('/api/plugins/active', { capability: 'rating', ids: models.map(({ id }) => id) });
+    const names = models.filter(({ id }) => ids.includes(id)).map(modelName);
+    toast('已改用：' + names.join('、'));
+  } finally {
+    saving = false;
+    render();
+  }
+}
+
+function renderComparison() {
+  const models = checkedRatings();
+  const panel = node('section', 'work-card');
+  const controls = node('div', 'work-actions');
+  for (const model of ratingModels) {
+    const label = node('label', 'work-check');
+    const check = node('input');
+    check.type = 'checkbox';
+    check.checked = checkedModels.has(model.id);
+    check.disabled = check.checked && models.length <= 2;
+    check.addEventListener('change', () => {
+      if (check.checked) checkedModels.add(model.id);
+      else checkedModels.delete(model.id);
+      run(() => fetchReview(0));
+    });
+    label.append(check, modelName(model));
+    controls.append(label);
+  }
+  const ruleLabel = node('label', 'work-field', '合起来怎么算');
+  const select = node('select');
+  for (const [key, label] of Object.entries(comparisonRules)) {
+    const item = node('option', '', label);
+    item.value = key;
+    select.append(item);
+  }
+  select.value = voteRule;
+  select.addEventListener('change', () => {
+    voteRule = select.value;
+    run(() => fetchReview(0));
+  });
+  ruleLabel.append(select);
+  controls.append(ruleLabel);
+  panel.append(controls, node('p', 'work-muted',
+    `这几个模型都看过的图：${comparison.total} 张，你标过 ${comparison.labelled} 张`));
+
+  if (comparison.labelled) {
+    const results = compareTable(['', '判敏感', '误报：你标正常，它判敏感', '漏掉：你标私密，它判安全']);
+    for (const [index, result] of comparison.rows.entries()) {
+      const row = results.body.insertRow();
+      const label = node('th', '', index === models.length ? '合起来' : modelName(models[index]));
+      label.scope = 'row';
+      row.append(label);
+      for (const value of [result.sensitive, result.falsePositive, result.falseNegative]) {
+        row.insertCell().textContent = value;
+      }
+    }
+    panel.append(results.table);
+  } else {
+    panel.append(node('p', 'work-muted', '还没有你标过的图，点下面一行开始标。'));
+  }
+
+  const patterns = compareTable(['', '张数', '你标过']);
+  for (const result of comparison.patterns) {
+    const row = patterns.body.insertRow();
+    const open = node('button', 'cap-btn', patternLabel(result.pattern, models));
+    open.type = 'button';
+    row.addEventListener('click', () => run(() => {
+      if (saving) return;
+      votePattern = result.pattern;
+      return fetchReview(0);
+    }));
+    row.insertCell().append(open);
+    row.insertCell().textContent = result.count;
+    row.insertCell().textContent = result.labelled;
+  }
+  panel.append(node('h3', '', '各模型怎么投'), patterns.table);
+
+  const installed = models.filter((model) => model.installed);
+  const adoption = node('div', 'work-actions');
+  const adopt = action('用勾选的模型做安全分级', () => adoptRatingModels(installed), 'cap-btn primary');
+  adopt.disabled = installed.length === 0;
+  adoption.append(adopt);
+  for (const model of models) {
+    if (!model.installed) adoption.append(node('span', 'work-muted', modelName(model) + ' 没装好，不会用上'));
+  }
+  panel.append(adoption, node('p', 'work-muted', '图库分级总是取这几个模型里最严的判断。'));
+  host.append(panel);
+}
+
 function render() {
   if (route.view !== 'review') return;
   const bar = node('div', 'work-toolbar');
   const queues = node('div', 'work-actions');
   for (const [key, label] of Object.entries(queueLabels)) {
     const control = action(label, () => switchQueue(key));
-    control.setAttribute('aria-pressed', String(queue === key));
+    control.setAttribute('aria-pressed', String(queue === key && !votePattern));
     queues.append(control);
   }
   const modes = node('div', 'work-actions');
@@ -241,21 +390,26 @@ function render() {
     control.setAttribute('aria-pressed', String(mode === key));
     modes.append(control);
   }
-  const total = mode === 'single' ? page?.total : batch?.selectedTotal;
-  const done = total ? mode === 'single' ? index + 1 : Math.min(batchOffset + batch.items.length, total) : 0;
+  const total = batchMode() ? batch?.selectedTotal : page?.total;
+  const done = total ? batchMode() ? Math.min(batchOffset + batch.items.length, total) : index + 1 : 0;
   const status = node('div', 'review-progress');
   const meter = node('progress');
   meter.max = total || 1;
   meter.value = done;
   meter.setAttribute('aria-label', '队列当前位置');
   status.append(meter, node('span', 'work-muted', done + ' / ' + (total || 0)));
-  bar.append(queues, modes, status);
+  bar.append(queues);
+  if (queue !== 'compare') bar.append(modes);
+  if (votePattern) bar.append(node('span', 'work-muted', patternLabel(votePattern, checkedRatings())));
+  if (!comparing()) bar.append(status);
   host.replaceChildren(bar);
   if (loading) host.append(node('p', 'work-muted', '正在加载…'));
-  else if (mode === 'single' && current()) renderSingle();
-  else if (mode === 'batch' && batch?.items.length) renderBatch();
+  else if (comparing()) {
+    if (comparison) renderComparison();
+  } else if (current()) renderSingle();
+  else if (batch?.items.length) renderBatch();
   else host.append(node('p', 'work-muted', '这个分级下没有要复核的图'));
-  if (saving) for (const control of host.querySelectorAll('button, input')) control.disabled = true;
+  if (saving) for (const control of host.querySelectorAll('button, input, select')) control.disabled = true;
 }
 
 async function applyOperation(operation, next) {
@@ -277,7 +431,7 @@ async function applyOperation(operation, next) {
 
 function decide(actionKey, categoryKey) {
   const item = current();
-  if (mode !== 'single' || !item || saving || loading) return;
+  if (batchMode() || !item || saving || loading) return;
   hideDuringSave = prefs.shield && actionKey === 'nsfw';
   const sha256 = item.sha256;
   const target = index;
@@ -295,6 +449,7 @@ function decide(actionKey, categoryKey) {
       ? { sha256s: [sha256], useSuggestions: true, resolveReview: true }
       : { sha256s: [sha256], category: categoryKey, resolveReview: true });
   }, async () => {
+    if (votePattern) return fetchReview(target + 1);
     await fetchReview(stayInQueue ? target + 1 : target);
     if (!stayInQueue && current()?.sha256 === sha256 && index + 1 < page.total) await fetchReview(index + 1);
   }).finally(() => { hideDuringSave = false; render(); });
@@ -329,12 +484,14 @@ async function undoReview() {
 }
 
 export function reviewShortcut(event) {
-  if (route.view !== 'review' || event.ctrlKey || event.metaKey || event.altKey || event.repeat) return false;
+  if (route.view !== 'review' || comparing() || event.ctrlKey || event.metaKey || event.altKey || event.repeat) return false;
   const key = event.key.toLowerCase();
   if (key === 'u') run(undoReview);
-  else if (mode !== 'single') return false;
+  else if (batchMode()) return false;
   else if (key === 'arrowleft' || key === 'arrowright') run(() => changePicture(key === 'arrowleft' ? -1 : 1));
-  else if (['a', 's', 'h', 'd'].includes(key)) run(() => decide({ a: 'accept', s: 'normal', h: 'nsfw', d: 'deferred' }[key]));
+  else if (key === 's' || key === 'h') run(() => decide(key === 's' ? 'normal' : 'nsfw'));
+  else if (votePattern) return false;
+  else if (key === 'a' || key === 'd') run(() => decide(key === 'a' ? 'accept' : 'deferred'));
   else if (/^[1-8]$/.test(key) && options.categories()[Number(key) - 1]) {
     run(() => decide('category', options.categories()[Number(key) - 1].key));
   } else return false;

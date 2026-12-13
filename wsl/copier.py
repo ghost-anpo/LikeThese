@@ -171,7 +171,12 @@ def validate_target_root(target_root: str, source_root: Path) -> Path:
     return target
 
 
-def validate_against_archives(target: Path, connection: sqlite3.Connection) -> None:
+def validate_against_libraries(target: Path, connection: sqlite3.Connection) -> None:
+    # Recheck at execution in case another library was registered after preview.
+    for (root,) in connection.execute("SELECT linux_root FROM sources"):
+        source = Path(root)
+        if target.is_relative_to(source) or source.is_relative_to(target):
+            raise ValueError("输出位置不能与已登记的图库重叠")
     for archive in archive_roots(connection):
         if target == archive or target.is_relative_to(archive) or archive.is_relative_to(target):
             raise ValueError("输出位置不能与已有归档目录重叠")
@@ -180,8 +185,7 @@ def validate_against_archives(target: Path, connection: sqlite3.Connection) -> N
 def _projection_selection(
     connection: sqlite3.Connection, source_id: int, scope: str,
     category: str, sha256s: list[str] | None, classification: str,
-    nsfw_level: str = "", exclude_gray_false_positives: bool = False,
-    include_wd_missed_nsfw: bool = False, prefer_vlm_arbiter: bool = False, *, match_selection: bool = False,
+    nsfw_level: str = "", *, match_selection: bool = False,
 ) -> list[sqlite3.Row]:
     conditions = [
         catalog.organization_scope_condition(scope),
@@ -193,25 +197,8 @@ def _projection_selection(
             raise ValueError("未知大类")
         conditions.append("q.category = ?")
         parameters.append(category)
-    nsfw_sql = multimodel_insights.output_nsfw_condition(
-        nsfw_level, "q",
-        exclude_gray_false_positives=exclude_gray_false_positives,
-        include_wd_missed_nsfw=include_wd_missed_nsfw,
-        prefer_vlm_arbiter=prefer_vlm_arbiter,
-    )
-    if nsfw_level in ("sfw", "nsfw", "safe"):
-        normal_matches = int(nsfw_level != "nsfw")
-        conditions.append(f"""CASE
-            WHEN q.manual_privacy = 'normal' THEN {normal_matches}
-            WHEN q.manual_privacy IN ('private_self', 'nsfw') THEN {1 - normal_matches}
-            ELSE ({nsfw_sql})
-        END""")
-    elif nsfw_sql:
-        if nsfw_level == "low":
-            conditions.append("q.manual_privacy IS NULL")
-        elif nsfw_level != "unscored":
-            conditions.append("COALESCE(q.manual_privacy, '') <> 'normal'")
-        conditions.append(nsfw_sql)
+    if nsfw_level:
+        conditions.append(multimodel_insights.space_filter_sql(nsfw_level, "q"))
     if sha256s is not None:
         selected = list(dict.fromkeys(str(value) for value in sha256s))
         if not selected:
@@ -276,14 +263,13 @@ def plan_output(
     connection: sqlite3.Connection, identity: str, target_root: str,
     category: str = "", sha256s: list[str] | None = None, scope: str = "all",
     classification: str = "categorized", nsfw_level: str = "",
-    exclude_gray_false_positives: bool = False, include_wd_missed_nsfw: bool = False,
-    prefer_vlm_arbiter: bool = False, *, match_selection: bool = False,
+    *, match_selection: bool = False, sub_scope: str = "",
 ) -> dict[str, Any]:
     """Build a read-only output plan; nothing is copied and nothing changes.
 
     A whole-album plan defaults to already-categorized content so uncategorized
     images never leak in through a category filter. A manual SHA selection is an
-    explicit user choice and therefore keeps every requested item.
+    explicit user choice within the requested privacy scope.
     """
     source = source_record(connection, identity)
     source_id = int(source["id"])
@@ -291,21 +277,11 @@ def plan_output(
     scope = normalize_scope(scope)
     category = str(category or "").strip()
     classification = "all" if sha256s is not None else normalize_classification(classification)
-    nsfw_level = "" if sha256s is not None else catalog.normalize_nsfw_level(nsfw_level)
-    exclude_gray_false_positives = multimodel_insights.require_boolean(
-        exclude_gray_false_positives, "排除灰区疑似误报",
-    )
-    include_wd_missed_nsfw = multimodel_insights.require_boolean(
-        include_wd_missed_nsfw, "补入可能漏判的敏感插画",
-    )
-    prefer_vlm_arbiter = multimodel_insights.require_boolean(prefer_vlm_arbiter, "优先采用终审结论")
-    if sha256s is not None:
-        exclude_gray_false_positives = include_wd_missed_nsfw = prefer_vlm_arbiter = False
+    nsfw_level = "" if not nsfw_level else multimodel_insights.rating_space(nsfw_level)
     target = validate_target_root(target_root, source_root)
-    validate_against_archives(target, connection)
+    validate_against_libraries(target, connection)
     rows = _projection_selection(
         connection, source_id, scope, category, sha256s, classification, nsfw_level,
-        exclude_gray_false_positives, include_wd_missed_nsfw, prefer_vlm_arbiter,
         match_selection=match_selection,
     )
     items: list[dict[str, Any]] = []
@@ -360,15 +336,13 @@ def plan_output(
         "schemaVersion": PLAN_SCHEMA_VERSION,
         "createdAt": utc_now(),
         "sourceIdentity": identity,
+        "subScope": sub_scope,
         "target": str(target),
         "targetDisplay": display_path(str(target)),
         "scope": scope,
         "category": category,
         "classification": classification,
         "nsfwLevel": nsfw_level,
-        "excludeGrayFalsePositives": exclude_gray_false_positives,
-        "includeWdMissedNsfw": include_wd_missed_nsfw,
-        "preferVlmArbiter": prefer_vlm_arbiter,
         "selection": "manual" if sha256s is not None else "album",
         "total": len(items),
         "bytes": total_bytes,
@@ -378,11 +352,8 @@ def plan_output(
         "items": items,
     }
     plan["planId"] = hashlib.sha256(compact_json({
-        "sourceIdentity": identity, "target": str(target), "scope": scope,
+        "sourceIdentity": identity, "subScope": sub_scope, "target": str(target), "scope": scope,
         "category": category, "classification": classification, "nsfwLevel": nsfw_level,
-        "excludeGrayFalsePositives": exclude_gray_false_positives,
-        "includeWdMissedNsfw": include_wd_missed_nsfw,
-        "preferVlmArbiter": prefer_vlm_arbiter,
         "selection": plan["selection"], "items": [
             {"sha256": item["sha256"], "relativePath": item["relativePath"], "action": item["action"]}
             for item in items
@@ -446,7 +417,16 @@ def execute_output(plan: dict[str, Any], connection: sqlite3.Connection) -> dict
     source_id = int(source["id"])
     source_root = Path(str(source["linux_root"])).resolve()
     target = validate_target_root(str(plan.get("target", "")), source_root)
-    validate_against_archives(target, connection)
+    validate_against_libraries(target, connection)
+    # Keep the preview's exact list. A privacy change may veto a copy, never add one.
+    level = plan.get("nsfwLevel")
+    if level and level != "all":
+        pending = [item["sha256"] for item in plan["items"] if item["action"] == "copy"]
+        allowed = {row["sha256"] for row in _projection_selection(
+            connection, source_id, plan["scope"], "", pending, "all", level, match_selection=True,
+        )}
+        if any(sha not in allowed for sha in pending):
+            raise ValueError("图片分级或可用范围已变化，请重新预览后再导出")
     results: list[dict[str, Any]] = []
     copied = skipped = blocked = failed = 0
     for item in plan.get("items", []):
@@ -508,9 +488,6 @@ def execute_output(plan: dict[str, Any], connection: sqlite3.Connection) -> dict
         "category": plan.get("category", ""),
         "classification": plan.get("classification", "categorized"),
         "nsfwLevel": plan.get("nsfwLevel", ""),
-        "excludeGrayFalsePositives": plan.get("excludeGrayFalsePositives", False),
-        "includeWdMissedNsfw": plan.get("includeWdMissedNsfw", False),
-        "preferVlmArbiter": plan.get("preferVlmArbiter", False),
         "total": len(results),
         "copied": copied,
         "skipped": skipped,
@@ -558,11 +535,12 @@ def write_manifest(plan: dict[str, Any], execution: dict[str, Any], target_root:
 def command_plan(arguments: argparse.Namespace) -> int:
     connection, _ = catalog.connect_database(arguments.database)
     try:
+        row = connection.execute("SELECT value FROM project_preferences WHERE key='unratedPictures'").fetchone()
+        multimodel_insights.unrated_visible = row is None or row[0] != "private"
         plan = plan_output(
             connection, arguments.source_identity, arguments.target,
             arguments.category or "", arguments.sha or None, arguments.scope,
             arguments.classification, arguments.nsfw_level,
-            arguments.exclude_gray_false_positives, arguments.include_wd_missed_nsfw, arguments.prefer_vlm_arbiter,
         )
         if arguments.output:
             output = Path(arguments.output).expanduser()
@@ -598,10 +576,7 @@ def build_parser() -> argparse.ArgumentParser:
     plan.add_argument("--category", default="")
     plan.add_argument("--scope", choices=("active", "archived", "all"), default="all")
     plan.add_argument("--classification", choices=catalog.CLASSIFICATION_SCOPES, default="categorized")
-    plan.add_argument("--nsfw-level", choices=catalog.NSFW_LEVEL_SCOPES, default="")
-    plan.add_argument("--exclude-gray-false-positives", action="store_true")
-    plan.add_argument("--include-wd-missed-nsfw", action="store_true")
-    plan.add_argument("--prefer-vlm-arbiter", action="store_true")
+    plan.add_argument("--nsfw-level", choices=("", "safe", "mild", "private"), default="")
     plan.add_argument("--sha", action="append")
     plan.add_argument("--output", default="")
     plan.set_defaults(handler=command_plan)

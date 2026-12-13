@@ -2,7 +2,6 @@
 
 from __future__ import annotations
 
-import fcntl
 import io
 import json
 import math
@@ -14,6 +13,8 @@ from pathlib import Path
 from typing import TYPE_CHECKING
 from zipfile import BadZipFile, ZipFile
 
+from platform_compat import lock_file
+
 if TYPE_CHECKING:
     from PIL import Image
 
@@ -21,7 +22,7 @@ VIDEO_EXTENSIONS = (".mov", ".mp4", ".m4v", ".webm", ".mkv", ".avi")
 CLIPSTRAL_FRAMES = 8
 BLUE_EYE_FRAMES = 6
 PROFILES = ((CLIPSTRAL_FRAMES, 768), (BLUE_EYE_FRAMES, 640))
-CACHE_ROOT = Path.home() / ".local/share/image-library/video-frames-v1"
+CACHE_ROOT = Path(os.environ.get('IMAGE_LIBRARY_VIDEO_FRAME_CACHE', Path.home() / ".local/share/image-library/video-frames-v1"))
 
 
 def _sample_times(duration: float, count: int) -> list[float]:
@@ -144,7 +145,7 @@ def _cached_profile(path, sha256, profile):
     target.parent.mkdir(parents=True, exist_ok=True)
     lock = target.with_suffix(".lock")
     with lock.open("a+b") as stream:
-        fcntl.flock(stream, fcntl.LOCK_EX)
+        lock_file(stream, blocking=True)
         try:
             with ZipFile(target) as archive:
                 from PIL import Image

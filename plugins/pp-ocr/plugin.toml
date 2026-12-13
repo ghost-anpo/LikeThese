@@ -1,0 +1,55 @@
+id = "pp-ocr"
+name = "PP-OCR"
+version = "1"
+description = "识别图片里的文字"
+capability = "ocr"
+recommended = true
+
+[model]
+repo = "PaddlePaddle/PP-OCRv6_medium_det_onnx+PaddlePaddle/PP-OCRv6_medium_rec_onnx"
+revision = "61323801669c338b7891481ec7bac61ce31b576a+50c7eacafc52fa7bcf4194e8cd08e46f8558504b"
+license = "apache-2.0"
+license_url = ""
+gated = false
+download_mb = 0
+vram_mb = 0
+
+[runtime]
+venv = "text-scan"
+gpu = true
+
+[install]
+python = ">=3.11"
+requirements.linux = [
+    "paddleocr==3.7.0",
+    "paddlex==3.7.2",
+    "onnxruntime-gpu[cuda,cudnn]==1.26.0",
+    "pillow==12.3.0",
+    "huggingface-hub==1.26.0",
+]
+requirements.macos = [
+    "paddleocr==3.7.0",
+    "paddlex==3.7.2",
+    "onnxruntime==1.26.0",
+    "pillow==12.3.0",
+    "huggingface-hub==1.26.0",
+]
+
+[[install.models]]
+repo = "PaddlePaddle/PP-OCRv6_medium_det_onnx"
+revision = "61323801669c338b7891481ec7bac61ce31b576a"
+files = ["inference.onnx", "inference.json", "inference.yml"]
+local_dir = "models/pp-ocrv6-medium/det/61323801669c338b7891481ec7bac61ce31b576a"
+
+[[install.models]]
+repo = "PaddlePaddle/PP-OCRv6_medium_rec_onnx"
+revision = "50c7eacafc52fa7bcf4194e8cd08e46f8558504b"
+files = ["inference.onnx", "inference.json", "inference.yml"]
+local_dir = "models/pp-ocrv6-medium/rec/50c7eacafc52fa7bcf4194e8cd08e46f8558504b"
+
+[tasks]
+ids = ["text-scan", "text-scan-one", "text-pipeline-one"]
+
+[results]
+analysis_kind = "text_safety_ocr"
+model_id = "image-library/pp-ocrv6-medium-text-safety"

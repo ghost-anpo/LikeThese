@@ -20,11 +20,12 @@ from typing import Any
 
 try:
     import catalog
+    import catalog_schema
     from library_registry import local_path
     from library_scope import shared_sha_sql, worker_connection
     import timing_events
 except ModuleNotFoundError:  # package entry point
-    from . import catalog, timing_events
+    from . import catalog, catalog_schema, timing_events
     from .library_registry import local_path
     from .library_scope import shared_sha_sql, worker_connection
 
@@ -89,24 +90,7 @@ APPLE_FIELDS = (
     "apple_timezone_offset", "apple_favorite", "apple_hidden", "apple_screenshot",
     "apple_albums_json", "apple_persons_json", "apple_place",
 )
-SCHEMA = """
-CREATE TABLE IF NOT EXISTS apple_asset_metadata (
-    source_id INTEGER NOT NULL REFERENCES sources(id) ON DELETE CASCADE,
-    sha256 TEXT NOT NULL,
-    added_date TEXT,
-    source_app_bundle TEXT,
-    apple_device_hint TEXT,
-    apple_timezone_name TEXT,
-    apple_timezone_offset INTEGER,
-    apple_favorite INTEGER CHECK(apple_favorite IN (0,1)),
-    apple_hidden INTEGER CHECK(apple_hidden IN (0,1)),
-    apple_screenshot INTEGER CHECK(apple_screenshot IN (0,1)),
-    apple_albums_json TEXT,
-    apple_persons_json TEXT,
-    apple_place TEXT,
-    PRIMARY KEY (source_id, sha256)
-) WITHOUT ROWID
-"""
+SCHEMA = catalog_schema.APPLE
 
 
 def _text(value: Any) -> str:
@@ -635,7 +619,7 @@ def import_plan(db, source_id, paths):
 # Only content-addressed data is portable. OCR sidecars, people/cluster IDs and
 # manual review, classification and privacy state remain with their library.
 REUSABLE = {
-    "specialized_analysis": (("model_id", "model_revision", "preprocessing_version"), "analyzed_at",
+    "specialized_analysis": (("analysis_kind", "model_id", "model_revision", "preprocessing_version"), "analyzed_at",
         "AND d.status='succeeded' AND d.analysis_kind<>'text_safety_ocr' "
         "AND CASE WHEN json_valid(d.result_json) THEN json_type(d.result_json,'$.ocrSidecar') IS NULL ELSE 1 END"),
     "asset_embeddings": (("model_id",), "indexed_at", ""),

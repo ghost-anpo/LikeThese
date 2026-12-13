@@ -2,7 +2,7 @@
 """Unified natural-language query parser and Reciprocal Rank Fusion (RRF) engine.
 
 Separates hard structured constraints (year, location, person, source_app) from
-soft multi-model relevance signals (SigLIP 2, WD Tagger, PP-OCR, memory notes),
+soft multi-model relevance signals (CLIPstral, WD Tagger, PP-OCR, memory notes),
 and fuses rankings with scale-invariant RRF instead of ad-hoc raw score addition.
 """
 
@@ -49,12 +49,37 @@ _WD_BILINGUAL_ALIASES: dict[str, tuple[str, ...]] = {
 }
 
 
+def query_vocabulary(connection, source_id):
+    people = ()
+    has_people = connection.execute(
+        "SELECT 1 FROM sqlite_master WHERE type='table' AND name='face_clusters'"
+    ).fetchone()
+    if has_people:
+        people = connection.execute(
+            "SELECT id, name FROM face_clusters WHERE source_id = ? ORDER BY length(name) DESC",
+            (source_id,),
+        ).fetchall()
+    loc_rows = connection.execute(
+        """
+        SELECT DISTINCT val FROM (
+            SELECT country_name AS val FROM asset_metadata WHERE source_id = ? AND TRIM(COALESCE(country_name, '')) <> ''
+            UNION
+            SELECT admin1 AS val FROM asset_metadata WHERE source_id = ? AND TRIM(COALESCE(admin1, '')) <> ''
+            UNION
+            SELECT city AS val FROM asset_metadata WHERE source_id = ? AND TRIM(COALESCE(city, '')) <> ''
+        ) ORDER BY length(val) DESC
+        """,
+        (source_id, source_id, source_id),
+    ).fetchall()
+    return people, loc_rows
+
+
 def parse_natural_query(
     query: str,
     connection: sqlite3.Connection,
     source_id: int,
     *,
-    now_year: int | None = None,
+    now_year: int | None = None, vocabulary=None,
 ) -> dict[str, Any]:
     """Extract hard constraints (year, location, person, source_app) + soft text."""
     raw = str(query or "").strip()
@@ -81,36 +106,15 @@ def parse_natural_query(
         year = str(cur_year - 2)
         remaining = remaining.replace("前年", " ")
 
-    # 2. Person match from face_clusters (named or "人物 N")
-    has_people = connection.execute(
-        "SELECT 1 FROM sqlite_master WHERE type='table' AND name='face_clusters'"
-    ).fetchone()
-    if has_people:
-        people = connection.execute(
-            "SELECT id, name FROM face_clusters WHERE source_id = ? ORDER BY length(name) DESC",
-            (source_id,),
-        ).fetchall()
-        for row in people:
-            pname = str(row[1] or "").strip()
-            if pname and pname in remaining:
-                person_id = str(row[0])
-                person_name = pname
-                remaining = remaining.replace(pname, " ", 1)
-                break
+    people, loc_rows = vocabulary if vocabulary is not None else query_vocabulary(connection, source_id)
+    for row in people:
+        pname = str(row[1] or "").strip()
+        if pname and pname in remaining:
+            person_id = str(row[0])
+            person_name = pname
+            remaining = remaining.replace(pname, " ", 1)
+            break
 
-    # 3. Location match from known countries / admin1 / cities in asset_metadata
-    loc_rows = connection.execute(
-        """
-        SELECT DISTINCT val FROM (
-            SELECT country_name AS val FROM asset_metadata WHERE source_id = ? AND TRIM(COALESCE(country_name, '')) <> ''
-            UNION
-            SELECT admin1 AS val FROM asset_metadata WHERE source_id = ? AND TRIM(COALESCE(admin1, '')) <> ''
-            UNION
-            SELECT city AS val FROM asset_metadata WHERE source_id = ? AND TRIM(COALESCE(city, '')) <> ''
-        ) ORDER BY length(val) DESC
-        """,
-        (source_id, source_id, source_id),
-    ).fetchall()
     for row in loc_rows:
         loc = str(row[0] or "").strip()
         if len(loc) >= 2 and loc in remaining:
@@ -175,7 +179,7 @@ def reciprocal_rank_fusion(
 
     Returns list of (sha256, normalized_score_0_to_1, matched_sources).
     """
-    w = weights or {"siglip": 1.0, "ocr": 0.90, "wd": 0.80, "note": 0.60}
+    w = weights or {"clipstral": 1.25, "ocr": 0.90, "wd": 0.80, "note": 0.60}
     scores: dict[str, float] = {}
     reasons: dict[str, list[str]] = {}
     max_possible = sum(w.get(src, 1.0) / (k + 1.0) for src, items in ranked_lists.items() if items)

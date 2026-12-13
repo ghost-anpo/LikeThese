@@ -1,6 +1,6 @@
 import { api, mediaURL, url } from './api.js';
 import { button, fileName, node, protectedItem, run, toast } from './dom.js';
-import { prefs, route } from './state.js';
+import { changes, prefs, route } from './state.js';
 
 const LEVELS = [
   { label: '稳妥', limit: 0.01, note: '其余图片的分数最多变 1%' },
@@ -9,6 +9,15 @@ const LEVELS = [
 ];
 
 let dialog;
+
+export function closePrune() {
+  if (dialog?.open) dialog.close();
+  dialog = undefined;
+}
+
+changes.addEventListener('preferences', event => {
+  if (event.detail === 'shield') closePrune();
+});
 
 function thumb(template, sha, samples) {
   const frame = node('span', 'prune-thumb');
@@ -27,7 +36,10 @@ function thumb(template, sha, samples) {
 }
 
 export function openPrune(template, onChanged) {
-  dialog ??= document.body.appendChild(node('dialog', 'maintenance-dialog prune-dialog'));
+  closePrune();
+  const panel = dialog = document.body.appendChild(node('dialog', 'maintenance-dialog prune-dialog'));
+  panel.addEventListener('close', () => panel.remove(), { once: true });
+  const context = { rating: route.rating, shield: prefs.shield };
   let level = LEVELS[1];
   let version = 0;
   const levels = node('div', 'prune-levels');
@@ -37,7 +49,7 @@ export function openPrune(template, onChanged) {
   const result = node('section', 'prune-result');
   const confirm = button('', () => run(apply), 'cap-btn primary');
   const footer = node('footer', 'work-actions prune-footer');
-  footer.append(button('取消', () => dialog.close(), 'cap-btn'), confirm);
+  footer.append(button('取消', () => panel.close(), 'cap-btn'), confirm);
   let plan;
   let samples = new Map();
   const chosen = new Set();
@@ -64,7 +76,7 @@ export function openPrune(template, onChanged) {
   function render() {
     const rows = plan.removable;
     if (!rows.length) {
-      result.replaceChildren(node('p', '', '这些例图都各有用处，' + (level === LEVELS[2] ?
+      result.replaceChildren(node('p', '', '当前可见的例图中，' + (level === LEVELS[2] ?
         '没有可以去掉的。' : '这一档没有可以去掉的，可以试试更大胆的一档。')));
       syncConfirm();
       return;
@@ -83,9 +95,8 @@ export function openPrune(template, onChanged) {
         else chosen.delete(pair.sha256);
         syncConfirm();
       });
-      const hidden = (sha) => prefs.shield && samples.get(sha) && protectedItem(samples.get(sha));
-      const removed = hidden(pair.sha256) ? '已遮挡的图片' : fileName({ name: pair.path });
-      const kept = hidden(pair.keep) ? '一张已遮挡的图片' : ' ' + fileName({ name: pair.keepPath }) + ' ';
+      const removed = fileName(samples.get(pair.sha256));
+      const kept = ' ' + fileName(samples.get(pair.keep)) + ' ';
       const text = node('span', 'prune-text');
       text.append(node('strong', '', removed),
         '和保留的' + kept + (pair.similarity >= .95 ? '几乎一样' : '很像'),
@@ -109,12 +120,13 @@ export function openPrune(template, onChanged) {
     confirm.hidden = true;
     result.replaceChildren(node('p', 'prune-working', '正在比较 ' + template.positiveShas.length + ' 张正例，大约要几秒…'));
     const [next, listed] = await Promise.all([
-      api('/api/patterns/' + template.id + '/prune-plan', { method: 'POST', body: { maxChange: level.limit } }),
+      api('/api/patterns/' + template.id + '/prune-plan', { method: 'POST', body: { ...context, maxChange: level.limit } }),
       samples.size ? null : api(url('/api/patterns/' + template.id + '/samples', { rating: route.rating })),
     ]);
-    if (current !== version || !dialog.open) return;
+    if (current !== version || !panel.open) return;
     if (listed) samples = new Map(listed.items.map((item) => [item.sha256, item]));
-    plan = next;
+    const visible = sha => samples.has(sha) && !(prefs.shield && protectedItem(samples.get(sha)));
+    plan = { ...next, removable: next.removable.filter(pair => visible(pair.sha256) && visible(pair.keep)) };
     chosen.clear();
     for (const pair of plan.removable) chosen.add(pair.sha256);
     render();
@@ -123,18 +135,18 @@ export function openPrune(template, onChanged) {
   async function apply() {
     confirm.disabled = true;
     const { removalId } = await api('/api/patterns/' + template.id + '/prune', {
-      method: 'POST', body: { sha256s: [...chosen] },
+      method: 'POST', body: { ...context, sha256s: [...chosen] },
     });
     const count = chosen.size;
-    dialog.close();
+    panel.close();
     await onChanged();
     toast('已去掉 ' + count + ' 张例图', { label: '撤回', operation: () => restorePruned(template, removalId, onChanged) });
   }
 
-  dialog.replaceChildren(node('h2', '', '精简「' + template.name + '」的例图'),
+  panel.replaceChildren(node('h2', '', '精简「' + template.name + '」的例图'),
     node('p', '', '去掉和别的例图几乎一样的正例，匹配结果保持不变，空出名额给更有用的例图。'),
     levels, note, result, footer);
-  dialog.showModal();
+  panel.showModal();
   run(load);
 }
 

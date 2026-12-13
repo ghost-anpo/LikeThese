@@ -9,6 +9,7 @@ import sqlite3
 from PIL import Image, ImageOps
 
 import catalog
+import catalog_schema
 import input_provenance
 
 
@@ -16,22 +17,7 @@ TASK = "color-spectrum"
 MIN_CHROMA = 0.035
 MIN_WEIGHT = 0.08
 SAMPLE_SIDE = 96
-SCHEMA = """
-CREATE TABLE IF NOT EXISTS asset_color_spectrum (
-    source_id INTEGER NOT NULL REFERENCES sources(id) ON DELETE CASCADE,
-    sha256 TEXT NOT NULL,
-    palette_json TEXT NOT NULL,
-    dominant_hue_deg REAL,
-    dominant_chroma REAL NOT NULL,
-    dominant_lightness REAL NOT NULL,
-    dominant_hex TEXT NOT NULL,
-    is_achromatic INTEGER NOT NULL CHECK (is_achromatic IN (0, 1)),
-    purity_score REAL NOT NULL CHECK (purity_score BETWEEN 0 AND 1),
-    sample_width INTEGER NOT NULL,
-    sample_height INTEGER NOT NULL,
-    PRIMARY KEY (source_id, sha256)
-) WITHOUT ROWID
-"""
+SCHEMA = catalog_schema.SPECTRUM
 ELIGIBLE_IMAGES = "a.source_id = ? AND a.state = 'active' AND a.media_kind = 'image' AND a.sha256 IS NOT NULL"
 def pending(db, source_id, classification="all", source_tier=None, processed_width=None):
     filters = catalog.classification_scope_condition(classification)

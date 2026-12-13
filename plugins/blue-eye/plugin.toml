@@ -1,0 +1,63 @@
+id = "blue-eye"
+name = "Blue-Eye"
+version = "1"
+description = "照片和插画的安全分级"
+capability = "rating"
+recommended = false
+
+[model]
+repo = "pp1618/Blue-Eye"
+revision = "main"
+license = "DINOv3 License"
+license_url = "https://huggingface.co/facebook/dinov3-vitl16-pretrain-lvd1689m"
+gated = true
+download_mb = 0
+vram_mb = 0
+
+[runtime]
+venv = "blue-eye"
+gpu = true
+
+[install]
+python = ">=3.11"
+access_repo = "facebook/dinov3-vitl16-pretrain-lvd1689m"
+requirements.linux = [
+    "torch==2.9.0",
+    "torchvision==0.24.0",
+    "transformers==5.26.0",
+    "huggingface-hub==2.6.0",
+    "safetensors==0.8.0",
+    "numpy==2.2.6",
+    "pillow==13.0.0",
+    "pillow-heif==1.9.0",
+    "opencv-python-headless==5.1.0.95",
+]
+requirements.macos = [
+    "torch==2.9.0",
+    "torchvision==0.24.0",
+    "transformers==5.26.0",
+    "huggingface-hub==2.6.0",
+    "safetensors==0.8.0",
+    "numpy==2.2.6",
+    "pillow==13.0.0",
+    "pillow-heif==1.9.0",
+    "opencv-python-headless==5.1.0.95",
+]
+
+[[install.models]]
+repo = "pp1618/Blue-Eye"
+revision = "49ce39641247eb2859a9ad1e472988bd4f67c8e3"
+files = ["config.json", "model.safetensors", "modeling.py"]
+local_dir = "models/blue-eye/49ce39641247eb2859a9ad1e472988bd4f67c8e3"
+
+[tasks]
+ids = ["blue-eye-nsfw"]
+
+[results]
+analysis_kind = "nsfw_blue_eye_classifier"
+model_id = "pp1618/Blue-Eye"
+
+[rating]
+field = "label"
+mild = ["suggestive"]
+private = ["explicit"]

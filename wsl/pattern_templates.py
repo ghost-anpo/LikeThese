@@ -5,6 +5,7 @@ from bisect import bisect_right
 from collections import Counter, OrderedDict
 from contextlib import closing
 from dataclasses import dataclass, field
+from hashlib import sha256
 import json
 import logging
 import math
@@ -145,7 +146,27 @@ def _score_samples(matrix, sample, positive_count):
     target[:positive_count] = 1.0
     weights = np.einsum("ij,i->j", sample, np.linalg.solve(_gram(sample), target))
     margins = np.einsum("ij,j->i", matrix, weights)
-    return np.clip(0.3 + 0.65 * margins, 0, 1)
+    return _visual_scores(margins, matrix, sample[:positive_count])
+
+
+def _limit_extrapolation(scores, nearest):
+    # A discriminative fit can separate two almost identical sets of examples
+    # by assigning large margins to unrelated pictures. Limit only the visual
+    # vote. At cosine 0.60 allow 60%, at 0.80 allow the full range.
+    return np.minimum(scores, np.clip(2 * nearest - 0.6, 0.5, 1))
+
+
+def _visual_scores(margins, matrix, positives):
+    scores = np.clip(0.3 + 0.65 * margins, 0, 1)
+    if not len(positives):
+        return scores
+    # Only project plausible matches, with bounded scratch space for large libraries.
+    indices = np.flatnonzero(scores > 0.5)
+    for start in range(0, len(indices), 512):
+        batch = indices[start:start + 512]
+        nearest = (matrix[batch] @ positives.T).max(axis=1)
+        scores[batch] = _limit_extrapolation(scores[batch], nearest)
+    return scores
 
 
 def _gram(sample):
@@ -233,7 +254,7 @@ class Visibility:
                     allowed.add(sha)
                 else:
                     allowed.discard(sha)
-        self.stamp = (*self.stamp[:2], manual)
+        self.stamp = (*self.stamp[:2], manual, self.stamp[3])
 
 
 def threshold_value(value):
@@ -326,7 +347,7 @@ def _template(row, models, removal=None):
     missing = [dict(sha256=sha, label=label)
                for label, hashes in (("positive", positive), ("negative", negative))
                for sha in hashes if sha not in models]
-    return dict(id=row["id"], parentId=row["parent_id"], name=row["name"],
+    return dict(id=row["id"], parentId=row["parent_id"], name=row["name"], updatedAt=row["updated_at"],
                 positiveShas=positive, negativeShas=negative,
                 missingSamples=missing,
                 staleSamples=sum(model != clipstral_index.MODEL_ID for model in models.values()),
@@ -335,6 +356,41 @@ def _template(row, models, removal=None):
                     id=removal["id"], count=removal["sample_count"], createdAt=removal["created_at"]),
                 anchorChoices=json.loads(row["ocr_anchors_json"]),
                 aspectPrior=json.loads(row["aspect_prior_json"]), threshold=row["threshold"])
+
+
+class PatternTree:
+    """One view of album membership shared by ranking, discovery and sample pruning."""
+
+    def __init__(self, templates):
+        self.templates = {item["id"]: item for item in templates}
+        self.children = {}
+        for item in self.templates.values():
+            self.children.setdefault(item["parentId"], []).append(item["id"])
+
+    def trained_nodes(self, root):
+        if root not in self.templates:
+            raise ValueError("当前图库里没有这个相册")
+        leaves = []
+        pending = [root]
+        while pending:
+            current = pending.pop()
+            if current in self.children:
+                pending.extend(self.children[current])
+            if self.templates[current]["positiveShas"]:
+                leaves.append(current)
+        return leaves
+
+    def siblings(self, leaf):
+        parent = self.templates[leaf]["parentId"]
+        if parent is None:
+            return []
+        return [other for other in self.children[parent] if other != leaf and other not in self.children]
+
+    def negative_sources(self, leaf):
+        # A broad parent concept can overlap every sibling. Never use it as a counterexample.
+        if leaf in self.children or not self.templates[leaf]["borrowEnabled"]:
+            return []
+        return self.siblings(leaf)
 
 
 def _leaf_rows(current, siblings, pins, template):
@@ -406,7 +462,7 @@ class _RidgeModel:
 
     def raw_scores(self, matrix):
         alpha = np.linalg.solve(_gram(self.vectors), self.target)
-        return np.clip(0.3 + 0.65 * (matrix @ (self.vectors.T @ alpha)), 0, 1)
+        return _visual_scores(matrix @ (self.vectors.T @ alpha), matrix, self.vectors[:len(self.positives)])
 
     def prepare(self, matrix, positions):
         self.positions = positions
@@ -426,7 +482,11 @@ class _RidgeModel:
         return rows
 
     def _scores(self, active, alpha):
-        return np.clip(0.3 + 0.65 * (self.projection[:, active] @ alpha), 0, 1)
+        projection = self.projection[:, active]
+        scores = np.clip(0.3 + 0.65 * (projection @ alpha), 0, 1)
+        # Active indices retain the original positives-first order during pruning.
+        count = np.count_nonzero(self.target[active] > 0)
+        return _limit_extrapolation(scores, projection[:, :count].max(axis=1)) if count else scores
 
     def _matched(self, scores, positive_rows, negative_rows):
         return ((scores >= self.threshold) | positive_rows) & ~negative_rows
@@ -482,6 +542,54 @@ class PatternTemplates:
         self.sidecar_terms = None
         self.terms_version = 0
         self.filled = set()
+
+    @staticmethod
+    def diagnose(db, source_id, template_id):
+        """Leave one visible example out at a time. Never use its pinned result as evidence."""
+        rows = db.execute(f"""
+            SELECT p.sha256, p.label, p.dim, p.vector_f16
+            FROM pattern_template_samples p JOIN pattern_templates t ON t.id=p.template_id
+            WHERE t.id=? AND t.source_id=? AND p.model_id=?
+              AND EXISTS (SELECT 1 FROM assets a WHERE a.source_id=t.source_id
+                  AND a.sha256=p.sha256 AND a.state='active'
+                  AND ({multimodel_insights.visual_risk_sql('a', require_rating=True)})=0
+                  AND NOT ({multimodel_insights.ocr_privacy_sql('a')}))
+            ORDER BY p.label DESC, p.sha256 LIMIT 501
+        """, (template_id, source_id, clipstral_index.MODEL_ID)).fetchall()
+        if len(rows) > 500:
+            return dict(message="例图超过 500 张，请先缩小图库范围。")
+        samples = [(sha, label, _normalized_vector(dim, data)) for sha, label, dim, data in rows]
+        samples = [(sha, label, vec) for sha, label, vec in samples if vec is not None]
+        pos = sum(label == "positive" for _, label, _ in samples)
+        neg = len(samples) - pos
+        if min(pos, neg) < 2:
+            return dict(message="当前安全范围内至少需要两张正例和两张负例。")
+        vectors = np.stack([vec for _, _, vec in samples]).astype(np.float64)
+        target = np.where(np.arange(len(samples)) < pos, 1., -1.)
+        inverse = np.linalg.inv(_gram(vectors))
+        margins = target - (inverse @ target) / np.diag(inverse)
+        similarity = vectors @ vectors[:pos].T
+        np.fill_diagonal(similarity, -np.inf)
+        scores = _limit_extrapolation(np.clip(0.3 + 0.65 * margins, 0, 1), similarity.max(axis=1))
+        # Weight both classes equally. Prefer a cutoff away from either boundary on ties.
+        suggestion = None
+        if min(pos, neg) >= 5:
+            # Leave-one-out omits text clues and easy unlabelled negatives. Avoid
+            # extrapolating a low cutoff into the large background population.
+            current = db.execute("SELECT threshold FROM pattern_templates WHERE id=? AND source_id=?",
+                                 (template_id, source_id)).fetchone()[0]
+            percent = round(current * 100)
+            cuts = np.arange(max(51, percent - 10), min(99, percent + 10) + 1) / 100
+            predictions = scores[:, None] >= cuts
+            loss = (~predictions[:pos]).sum(axis=0) * neg + predictions[pos:].sum(axis=0) * pos
+            baseline = (scores[:pos] < current).sum() * neg + (scores[pos:] >= current).sum() * pos
+            if cuts.size and loss.min() <= 0.4 * pos * neg and loss.min() < baseline:
+                best = cuts[loss == loss.min()]
+                clearance = np.abs(scores[:, None] - best).min(axis=0)
+                suggestion = float(best[clearance.argmax()])
+        return dict(positive=pos, negative=neg, suggested=suggestion,
+                    examples=[dict(sha256=sha, label=label, score=float(score))
+                              for (sha, label, _), score in zip(samples, scores)])
 
     def _cached_terms(self):
         if self.sidecar_terms is None:
@@ -554,31 +662,86 @@ class PatternTemplates:
             FROM pattern_sample_removals r JOIN pattern_templates t ON t.id=r.template_id
             WHERE t.source_id=? AND r.restored_at IS NULL ORDER BY r.id
         """, (source_id,))}
-        return [_template(row, models.get(row["id"], {}), removals.get(row["id"])) for row in db.execute(
-            "SELECT * FROM pattern_templates WHERE source_id=? ORDER BY id", (source_id,),
-        )]
+        items = {}
+        for row in db.execute("SELECT * FROM pattern_templates WHERE source_id=? ORDER BY id", (source_id,)):
+            item = _template(row, models.get(row["id"], {}), removals.get(row["id"]))
+            item.update(borrowNegatives=row["borrow_negatives"], discovery=row["discovery"])
+            items[item["id"]] = item
+        for item in items.values():
+            for key, effective, default in (("borrowNegatives", "borrowEnabled", False),
+                                            ("discovery", "discoveryEnabled", True)):
+                current = item
+                while current and current[key] is None:
+                    current = items.get(current["parentId"])
+                item[effective] = bool(current[key]) if current else default
+        return list(items.values())
 
     def save(self, db, source_id, template_id, body):
         with db:
             db.execute("BEGIN IMMEDIATE")
             return self._save(db, source_id, template_id, body)
 
+    @staticmethod
+    def _require_visible_samples(db, source_id, hashes, scope, space, shield):
+        if not 1 <= len(hashes) <= 500:
+            raise ValueError("请选择 1 到 500 张图片作为例图")
+        visible = multimodel_insights.space_filter_sql(space, "a")
+        if shield:
+            visible += f" AND ({multimodel_insights.visual_risk_sql('a')})=0 AND NOT ({multimodel_insights.ocr_privacy_sql('a')})"
+        allowed = db.execute(f"""
+            SELECT count(DISTINCT a.sha256) FROM json_each(?) x CROSS JOIN main.assets a
+            WHERE a.source_id=? AND a.sha256=x.value AND a.state='active'
+              AND (?='' OR instr(a.relative_path, ? || '/')=1) AND {visible}
+        """, (json.dumps(hashes), source_id, scope, scope)).fetchone()[0]
+        if allowed != len(set(hashes)):
+            raise ValueError("选择中有已遮挡或不在当前范围的图片，未改动。请刷新后重选")
+
+    def from_selection(self, db, source_id, name, hashes, scope, space, shield, parent=None):
+        with db:
+            db.execute("BEGIN IMMEDIATE")
+            self._require_visible_samples(db, source_id, hashes, scope, space, shield)
+            return self._save(db, source_id, None, {"name": name, "positiveShas": hashes, "parentId": parent})
+
+    def label_batch(self, db, source_id, template_id, hashes, label, scope, space, shield, undo_version=None):
+        """Only add unlabelled examples. Reject a stale selection as a unit, including on undo."""
+        if label not in ("positive", "negative"):
+            raise ValueError("请选择正例或负例")
+        with db:
+            db.execute("BEGIN IMMEDIATE")
+            row = db.execute("""
+                SELECT positive_shas_json,negative_shas_json,updated_at FROM pattern_templates
+                WHERE id=? AND source_id=?
+            """, (template_id, source_id)).fetchone()
+            if row is None:
+                raise ValueError("当前图库里没有此相册")
+            positive, negative = json.loads(row[0]), json.loads(row[1])
+            wanted = set(hashes)
+            target = positive if label == "positive" else negative
+            self._require_visible_samples(db, source_id, hashes, scope, space, shield)
+            if undo_version is not None:
+                if undo_version != row[2] or not wanted.issubset(target):
+                    raise ValueError("相册已有其他改动，未撤销。请刷新后查看例图")
+                target[:] = [sha for sha in target if sha not in wanted]
+            else:
+                if wanted.intersection(positive) or wanted.intersection(negative):
+                    raise ValueError("所选图片已有标注，未改动。请刷新后重选")
+                target.extend(hashes)
+            return self._save(db, source_id, template_id, {"positiveShas": positive, "negativeShas": negative})
+
     def _save(self, db, source_id, template_id, body):
         existing = {entry["id"]: entry for entry in self.list(db, source_id)}
         if template_id is not None and template_id not in existing:
-            raise ValueError("当前图库里没有此模板")
+            raise ValueError("当前图库里没有此相册")
         row = existing.get(template_id, {})
         parent = body.get("parentId", row.get("parentId"))
         if parent is not None and (type(parent) is not int or parent not in existing):
-            raise ValueError("当前图库里没有此父模板")
+            raise ValueError("当前图库里没有此分组")
         if row and parent != row["parentId"]:
             ancestor = parent
             while ancestor is not None:
                 if ancestor == template_id:
-                    raise ValueError("不能把模板放进它自己里面")
+                    raise ValueError("不能把相册放进它自己里面")
                 ancestor = existing[ancestor]["parentId"]
-        if parent and (existing[parent]["positiveShas"] or existing[parent]["negativeShas"]):
-            raise ValueError("「" + existing[parent]["name"] + "」有自己的例图，不能当分组")
         name = str(body.get("name", row.get("name", ""))).strip()
         if not 1 <= len(name) <= 80:
             raise ValueError("名称要在 1 到 80 个字之间")
@@ -607,9 +770,6 @@ class PatternTemplates:
         positive, negative = list(dict.fromkeys(positive)), list(dict.fromkeys(negative))
         if set(positive) & set(negative):
             raise ValueError("一张图不能既是正例又是负例")
-        if any(entry["parentId"] == template_id for entry in existing.values()) and template_id is not None:
-            if positive or negative:
-                raise ValueError("分组没有自己的例图，请在组里的模板上添加")
         desired = {sha: label for label, values in (("positive", positive), ("negative", negative))
                    for sha in values}
         samples_changed = template_id is None or sample is not None or "positiveShas" in body or "negativeShas" in body
@@ -622,7 +782,7 @@ class PatternTemplates:
             added = {sha for sha, label in desired.items() if sha not in pins and missing.get(sha) != label}
             new_pins = _sample_records(db, source_id, added, self.ocr_index_path, active_only=True)
             if added != new_pins.keys():
-                raise ValueError("这张图还没分析完，暂时不能当例图")
+                raise ValueError("这张图还没识别完，暂时不能当例图")
         choices = body.get("anchorChoices", row.get("anchorChoices", {}))
         anchor = body.get("anchor")
         if anchor is not None:
@@ -653,6 +813,11 @@ class PatternTemplates:
                           negative_shas_json=?, ocr_anchors_json=?, aspect_prior_json=?, threshold=?,
                           updated_at=? WHERE id=?""",
                        (parent, name, *encoded, threshold, now, template_id))
+        for key, column in (("borrowNegatives", "borrow_negatives"), ("discovery", "discovery")):
+            if key in body:
+                if body[key] is not None and type(body[key]) is not bool:
+                    raise ValueError("无效的分组策略")
+                db.execute(f"UPDATE pattern_templates SET {column}=? WHERE id=?", (body[key], template_id))
         if samples_changed:
             db.executemany("DELETE FROM pattern_template_samples WHERE template_id=? AND sha256=?",
                            [(template_id, sha) for sha in pins.keys() - desired.keys()])
@@ -755,8 +920,7 @@ class PatternTemplates:
                 return self._remember(self.cache, source_id, (corpus, stamp), 3)
 
     @staticmethod
-    def _visibility_rows(db, source_id, hashes=None):
-        visual = multimodel_insights.visual_risk_sql("a")
+    def _visibility_rows(db, source_id, hashes=None, *, visual):
         ocr = multimodel_insights.ocr_privacy_sql("a")
         nsfw = multimodel_insights.space_filter_sql("nsfw", "a")
         if hashes is None:
@@ -791,33 +955,50 @@ class PatternTemplates:
             self.visibility_refreshing.add(source_id)
             threading.Thread(target=self._refresh_visibility, args=(connect, source_id), daemon=True).start()
 
+    def current_members(self, db, source_id, space, *, include_archived=False):
+        """Reuse only an exact snapshot of the caller's read transaction."""
+        corpus, privacy, _, manual = self.versions(db, source_id)
+        visual = multimodel_insights.visual_risk_sql("a")
+        stamp = (corpus, privacy, manual, sha256(visual.encode()).hexdigest())
+        with self.visibility_lock:
+            snapshot = self.visibility.get(source_id)
+            if snapshot is None or snapshot.stamp != stamp:
+                return None
+            if include_archived:
+                return [sha for sha, row in snapshot.rows.items() if row.fits(space)]
+            return snapshot.allowed(space).copy()
+
     def visibility_for(self, db, source_id, connect=None, *, samples=None):
         corpus, privacy, _, manual = self.versions(db, source_id)
-        stamp = (corpus, privacy, manual)
+        visual = multimodel_insights.visual_risk_sql("a")
+        stamp = (corpus, privacy, manual, sha256(visual.encode()).hexdigest())
         with self.visibility_lock:
             cached = self.visibility.get(source_id)
+            if cached is not None and cached.stamp[3] != stamp[3]:
+                del self.visibility[source_id]
+                cached = None
             if cached is not None:
                 self.visibility.move_to_end(source_id)
-                if cached.stamp[:2] == stamp[:2] or connect is not None:
+                if cached.stamp[:2] == stamp[:2] or (connect is not None and samples is None):
                     if cached.stamp[2] < manual:
                         hashes = [row[0] for row in db.execute("""
                             SELECT digest FROM pattern_manual_changes WHERE source_id=? AND version>?
                         """, (source_id, cached.stamp[2]))]
-                        cached.patch(hashes, self._visibility_rows(db, source_id, hashes) if hashes else {}, manual)
+                        cached.patch(hashes, self._visibility_rows(db, source_id, hashes, visual=visual) if hashes else {}, manual)
                     if cached.stamp[:2] != stamp[:2]:
                         self._queue_visibility(connect, source_id)
                     return cached
-            elif samples is not None and connect is not None:
+            if samples is not None and connect is not None:
                 self._queue_visibility(connect, source_id)
             build_lock = self.visibility_build_locks.setdefault(source_id, threading.Lock())
-        if cached is None and samples is not None and connect is not None:
-            return Visibility(self._visibility_rows(db, source_id, samples), stamp)
+        if samples is not None and connect is not None:
+            return Visibility(self._visibility_rows(db, source_id, samples, visual=visual), stamp)
         with build_lock:
             with self.visibility_lock:
                 cached = self.visibility.get(source_id)
                 if cached and cached.stamp == stamp:
                     return cached
-            result = Visibility(self._visibility_rows(db, source_id), stamp)
+            result = Visibility(self._visibility_rows(db, source_id, visual=visual), stamp)
             with self.visibility_lock:
                 cached = self.visibility.get(source_id)
                 if not cached or all(new >= old for new, old in zip(stamp[:2], cached.stamp[:2])):
@@ -849,17 +1030,7 @@ class PatternTemplates:
         return pins
 
     def _tree(self, db, source_id):
-        templates = {row["id"]: row for row in self.list(db, source_id)}
-        children = {}
-        for template in templates.values():
-            children.setdefault(template["parentId"], []).append(template["id"])
-
-        def siblings(leaf):
-            parent = templates[leaf]["parentId"]
-            if parent is None:
-                return []
-            return [other for other in children[parent] if other != leaf and other not in children]
-        return templates, children, siblings
+        return PatternTree(self.list(db, source_id))
 
     def move(self, db, source_id, template_id, parent):
         """Put a template (and everything under it) into another group, or at the top level."""
@@ -867,23 +1038,24 @@ class PatternTemplates:
             db.execute("BEGIN IMMEDIATE")
             existing = {entry["id"]: entry for entry in self.list(db, source_id)}
             if template_id not in existing:
-                raise ValueError("当前图库里没有此模板")
+                raise ValueError("当前图库里没有此相册")
             previous = existing[template_id]["parentId"]
             return self._save(db, source_id, template_id, {"parentId": parent}), previous
 
     def overlaps(self, db, source_id, template_id):
         """Group siblings that would also claim most of this template's own examples."""
-        templates, children, siblings = self._tree(db, source_id)
+        tree = self._tree(db, source_id)
+        templates = tree.templates
         moved = templates[template_id]
-        if template_id in children or moved["parentId"] is None:
+        if template_id in tree.children or moved["parentId"] is None:
             return []
         corpus, _ = self._corpus(db, source_id, self.versions(db, source_id)[0])
         pins = self._pins(db, source_id, corpus)
         mine = [sha for sha in moved["positiveShas"] if sha in corpus.rows and sha in pins.get(template_id, {})]
         found = []
-        for other in siblings(template_id):
+        for other in tree.siblings(template_id):
             template = templates[other]
-            context = [leaf for leaf in siblings(other) if leaf != template_id]
+            context = [leaf for leaf in tree.negative_sources(other) if leaf != template_id]
             selected, positives, negatives = _leaf_rows(other, context, pins, template)
             if not mine or not positives:
                 continue
@@ -901,17 +1073,25 @@ class PatternTemplates:
         """
         corpus_version, _, examples_version, _ = self.versions(db, source_id)
         corpus, stamp = self._corpus(db, source_id, corpus_version, connect)
-        templates, children, siblings = self._tree(db, source_id)
+        tree = self._tree(db, source_id)
+        templates = tree.templates
         if template_id not in templates:
-            raise ValueError("当前图库里没有此模板")
-        others = [leaf for leaf in siblings(template_id) if templates[leaf]["positiveShas"]]
+            raise ValueError("当前图库里没有此相册")
+        # A parent covers its own subtree. A leaf is looking for new examples
+        # alongside its siblings, so keep the leaf itself out of that search.
+        if not templates[template_id]["discoveryEnabled"]:
+            return corpus, []
+        parent_view = template_id in tree.children
+        others = tree.trained_nodes(template_id) if parent_view else [
+            leaf for leaf in tree.siblings(template_id) if templates[leaf]["positiveShas"]
+        ]
         pins = self._pins(db, source_id, corpus) if others else {}
         claimed = np.zeros(len(corpus.shas), bool)
         positives = {}
         with self.scoring_lock:
             for leaf in others:
-                scored = self._leaf_scores(corpus, "", (source_id, stamp, examples_version), leaf,
-                                           siblings(leaf), pins, templates[leaf])
+                scored = self._leaf_scores(corpus, scope if parent_view else "", (source_id, stamp, examples_version),
+                                           leaf, tree.negative_sources(leaf), pins, templates[leaf])
                 if scored is None:
                     continue
                 claimed |= scored[0] >= np.float32(templates[leaf]["threshold"])
@@ -967,17 +1147,18 @@ class PatternTemplates:
     def prune_plan(self, db, source_id, template_id, max_change=0.03):
         """Find positives whose removal leaves every match in the template's group unchanged."""
         started = time.monotonic()
-        templates, children, siblings = self._tree(db, source_id)
+        tree = self._tree(db, source_id)
+        templates = tree.templates
         if template_id not in templates:
-            raise ValueError("当前图库里没有此模板")
-        if template_id in children:
-            raise ValueError("分组没有自己的例图，请在里面的模板上精简")
+            raise ValueError("当前图库里没有此相册")
+        if template_id in tree.children:
+            raise ValueError("请在子相册里精简例图")
         corpus, _ = self._corpus(db, source_id, self.versions(db, source_id)[0])
         pins = self._pins(db, source_id, corpus)
-        if not _leaf_rows(template_id, siblings(template_id), pins, templates[template_id])[1]:
-            raise ValueError("这个模板还没有可用的正例")
-        group = [template_id] + [leaf for leaf in siblings(template_id)
-                                 if _leaf_rows(leaf, siblings(leaf), pins, templates[leaf])[1]]
+        if not _leaf_rows(template_id, tree.negative_sources(template_id), pins, templates[template_id])[1]:
+            raise ValueError("这个相册还没有可用的正例")
+        group = [template_id] + [leaf for leaf in tree.siblings(template_id)
+                                 if _leaf_rows(leaf, tree.negative_sources(leaf), pins, templates[leaf])[1]]
         own = {leaf: set(templates[leaf]["negativeShas"]) for leaf in group}
 
         def real_matches(removed):
@@ -989,7 +1170,7 @@ class PatternTemplates:
                 if leaf == template_id:
                     template = {**template, "positiveShas": [sha for sha in template["positiveShas"]
                                                              if sha not in removed]}
-                selected, positives, negatives = _leaf_rows(leaf, siblings(leaf), local, template)
+                selected, positives, negatives = _leaf_rows(leaf, tree.negative_sources(leaf), local, template)
                 if not positives:
                     result[leaf] = frozenset()
                     continue
@@ -998,7 +1179,7 @@ class PatternTemplates:
                     scores >= np.float32(template["threshold"])))
             return result
 
-        models = {leaf: _RidgeModel(leaf, siblings(leaf), pins, templates[leaf]) for leaf in group}
+        models = {leaf: _RidgeModel(leaf, tree.negative_sources(leaf), pins, templates[leaf]) for leaf in group}
         floor = max(0.0, min(float(model.threshold) for model in models.values()) - 0.05)
         keep = np.zeros(len(corpus.shas), bool)
         for model in models.values():
@@ -1062,19 +1243,19 @@ class PatternTemplates:
             db.execute("BEGIN IMMEDIATE")
             existing = {entry["id"]: entry for entry in self.list(db, source_id)}
             if template_id not in existing:
-                raise ValueError("当前图库里没有此模板")
+                raise ValueError("当前图库里没有此相册")
             positives = existing[template_id]["positiveShas"]
             if not isinstance(hashes, list) or not hashes or not set(hashes) <= set(positives):
-                raise ValueError("只能去掉这个模板现有的正例")
+                raise ValueError("只能去掉这个相册现有的正例")
             removed = set(hashes)
             remaining = [sha for sha in positives if sha not in removed]
             if len(remaining) < 2:
-                raise ValueError("每个模板至少保留 2 张正例")
+                raise ValueError("每个相册至少保留 2 张正例")
             rows = db.execute(f"""
                 SELECT * FROM pattern_template_samples WHERE template_id=? AND sha256 IN ({",".join("?" * len(removed))})
             """, (template_id, *removed)).fetchall()
             if len(rows) != len(removed):
-                raise ValueError("有例图缺少图片分析结果，不能精简")
+                raise ValueError("有例图缺少图片识别结果，不能精简")
             saved = [{**dict(row), "vector_f16": base64.b64encode(row["vector_f16"]).decode()} for row in rows]
             removal = db.execute("""
                 INSERT INTO pattern_sample_removals(template_id, positives_before_json, samples_json,
@@ -1112,46 +1293,40 @@ class PatternTemplates:
                        (catalog.utc_now(), removal_id))
             return self._save(db, source_id, template_id, {"positiveShas": ordered})
 
+    def _standalone_filter(self, db, source_id, space, visibility=None, connect=None):
+        # Gallery cards fold a Live Photo clip into the still unless the clip
+        # needs separate privacy handling. Pairing can change without re-embedding.
+        clips = [row[0] for row in db.execute(
+            "SELECT video_sha256 FROM main.live_photo_pairs WHERE source_id=?", (source_id,))]
+        if space == "all" and not clips:
+            return None, frozenset(), None
+        if visibility is None:
+            visibility = self.visibility_for(db, source_id, connect)
+        with self.visibility_lock:
+            folded = frozenset(sha for sha in clips if sha in visibility.rows and not visibility.rows[sha].nsfw)
+            allowed = None if space == "all" else visibility.allowed(space).copy()
+            return allowed, folded, visibility.stamp
+
     def ranked(self, db, source_id, scope, template_id, space="all", *, defaults=False, connect=None, visibility=None):
         corpus_version, _, examples_version, _ = self.versions(db, source_id)
         corpus, stamp = self._corpus(db, source_id, corpus_version, connect)
         key = source_id, scope, template_id, space, defaults, stamp, examples_version
-        allowed = None
-        if space != "all":
-            if visibility is None:
-                visibility = self.visibility_for(db, source_id, connect)
-            with self.visibility_lock:
-                allowed = visibility.allowed(space)
-                key += (visibility.stamp,)
+        allowed, folded, visibility_stamp = self._standalone_filter(db, source_id, space, visibility, connect)
+        key += (folded, visibility_stamp)
         with self.scoring_lock:
             result = self.rankings.get(key)
             if result is not None:
                 self.rankings.move_to_end(key)
                 return result, stamp
-            templates = {row["id"]: row for row in self.list(db, source_id)}
-            if template_id not in templates:
-                raise ValueError("当前图库里没有这个模板")
-            children = {}
-            for template in templates.values():
-                children.setdefault(template["parentId"], []).append(template["id"])
-            leaves = []
-            pending = [template_id]
-            while pending:
-                current = pending.pop()
-                if current in children:
-                    pending.extend(children[current])
-                elif templates[current]["positiveShas"]:
-                    leaves.append(current)
+            tree = self._tree(db, source_id)
+            leaves = tree.trained_nodes(template_id)
             pins = self._pins(db, source_id, corpus) if leaves else {}
             combined = np.full(len(corpus.shas), -1, dtype=np.float32)
             anchors = dict(clues=[], lifted=0, dropped=0)
             for current in leaves:
-                template = templates[current]
-                parent = template["parentId"]
-                siblings = [sibling for sibling in children[parent] if sibling != current and sibling not in children
-                            ] if parent is not None else ()
+                template = tree.templates[current]
                 scored = self._leaf_scores(corpus, scope, (source_id, stamp, examples_version),
-                                           current, siblings, pins, template)
+                                           current, tree.negative_sources(current), pins, template)
                 if scored is None:
                     continue
                 scores, chips = scored
@@ -1162,7 +1337,7 @@ class PatternTemplates:
                 np.maximum(combined, scores, out=combined)
             items = tuple(sorted(
                 ((corpus.shas[i], float(combined[i])) for i in np.flatnonzero(combined >= 0)
-                 if allowed is None or corpus.shas[i] in allowed),
+                 if corpus.shas[i] not in folded and (allowed is None or corpus.shas[i] in allowed)),
                 key=lambda item: (-item[1], item[0]),
             ))
             result = Ranking(items, tuple(-score for _, score in items), anchors)
@@ -1172,6 +1347,48 @@ class PatternTemplates:
         threshold = None if threshold is None else threshold_value(threshold)
         ranking, _ = self.ranked(db, source_id, scope, template_id, space, defaults=threshold is None)
         return list(ranking.above(threshold or 0)), ranking.anchors
+
+    def combined_shas(self, db, source_id, scope, conditions, space, existing=None, *, any_of=False, exclude=()):
+        """Combine leaf masks on a shared vector index. Unindexed assets never match NOT."""
+        event = None if existing is None else set(existing)
+        if len(conditions) == 1 and not exclude:
+            matches, _ = self.match(db, source_id, scope, *conditions[0], space)
+            return sorted(sha for sha, _ in matches if event is None or sha in event)
+
+        version, _, examples, _ = self.versions(db, source_id)
+        corpus, stamp = self._corpus(db, source_id, version)
+        tree = self._tree(db, source_id)
+        pins = self._pins(db, source_id, corpus)
+        key = (source_id, stamp, examples)
+
+        def membership(root, threshold, *, excluding=False):
+            leaves = tree.trained_nodes(root)
+            hits = np.zeros(len(corpus.shas), dtype=bool)
+            limit = None if threshold is None else threshold_value(threshold)
+            for leaf in leaves:
+                template = tree.templates[leaf]
+                scored = self._leaf_scores(corpus, scope, key, leaf, tree.negative_sources(leaf), pins, template)
+                if scored is None:
+                    if excluding:
+                        raise ValueError("排除条件有失效的正例，请先更新例图")
+                    continue
+                cutoff = template["threshold"] if limit is None else limit
+                hits |= scored[0] >= np.float32(cutoff)
+            if excluding and not leaves:
+                raise ValueError("排除条件没有可用的正例，请先添加例图")
+            return hits
+
+        with self.scoring_lock:
+            selected = np.full(len(corpus.shas), not any_of, dtype=bool)
+            combine = np.logical_or if any_of else np.logical_and
+            for root, threshold in conditions:
+                combine(selected, membership(root, threshold), out=selected)
+            for root in exclude:
+                selected &= ~membership(root, None, excluding=True)
+        allowed, folded, _ = self._standalone_filter(db, source_id, space)
+        hashes = (corpus.shas[i] for i in np.flatnonzero(selected))
+        return [sha for sha in hashes if sha not in folded and (allowed is None or sha in allowed)
+                and (event is None or sha in event)]
 
     def warm(self, db, source_id, connect=None):
         version = self.versions(db, source_id)[0]

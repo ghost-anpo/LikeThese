@@ -4,8 +4,20 @@
 from __future__ import annotations
 
 import argparse
+from contextlib import closing
 import json
+from pathlib import Path
 import sqlite3
+
+
+def snapshot(source: Path, destination: Path) -> dict:
+    with closing(sqlite3.connect(source.resolve().as_uri() + "?mode=ro", uri=True)) as original:
+        with closing(sqlite3.connect(destination)) as target:
+            original.backup(target)
+        return {
+            "schemaVersion": original.execute("PRAGMA user_version").fetchone()[0],
+            "journalMode": original.execute("PRAGMA journal_mode").fetchone()[0],
+        }
 
 
 def main() -> int:
@@ -14,19 +26,7 @@ def main() -> int:
     parser.add_argument("--destination", required=True)
     arguments = parser.parse_args()
 
-    source = sqlite3.connect(f"file:{arguments.source}?mode=ro", uri=True)
-    try:
-        destination = sqlite3.connect(arguments.destination)
-        try:
-            source.backup(destination)
-        finally:
-            destination.close()
-        schema_version = int(source.execute("PRAGMA user_version").fetchone()[0])
-        journal_mode = str(source.execute("PRAGMA journal_mode").fetchone()[0])
-    finally:
-        source.close()
-
-    print(json.dumps({"schemaVersion": schema_version, "journalMode": journal_mode}))
+    print(json.dumps(snapshot(Path(arguments.source), Path(arguments.destination))))
     return 0
 
 

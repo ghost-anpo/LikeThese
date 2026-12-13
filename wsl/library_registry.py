@@ -14,7 +14,9 @@ def local_path(value):
     if not isinstance(value, str) or not value.strip() or "\0" in value:
         raise ValueError("请输入本地绝对目录")
     value = value.strip()
-    if re.match(r"^[a-zA-Z]:[\\/]", value):
+    if os.name == "nt":
+        path = Path(value).expanduser()
+    elif re.match(r"^[a-zA-Z]:[\\/]", value):
         windows = PureWindowsPath(value)
         path = Path("/mnt", windows.drive[0].lower(), *windows.parts[1:])
     else:
@@ -26,6 +28,8 @@ def local_path(value):
 
 
 def windows_path(path, distribution):
+    if os.name == "nt":
+        return str(path)
     match = re.fullmatch(r"/mnt/([a-z])(?:/(.*))?", str(path))
     if match:
         return match[1].upper() + ":\\" + (match[2] or "").replace("/", "\\")
@@ -34,7 +38,7 @@ def windows_path(path, distribution):
 
 def _path_key(path):
     value = str(path)
-    return value.casefold() if re.match(r"^/mnt/[a-z](?:/|$)", value) else value
+    return value.casefold() if os.name == "nt" or re.match(r"^/mnt/[a-z](?:/|$)", value) else value
 
 
 def overlaps(left, right):
@@ -99,22 +103,6 @@ class LibraryRegistry:
     def __init__(self, store, distribution):
         self.store = store
         self.distribution = distribution
-        with closing(store.connect()) as db, db:
-            db.execute("""
-                CREATE TABLE IF NOT EXISTS library_aliases (
-                    source_id INTEGER PRIMARY KEY REFERENCES sources(id) ON DELETE CASCADE,
-                    name TEXT NOT NULL
-                )
-            """)
-
-            db.execute("""
-                CREATE TABLE IF NOT EXISTS library_scope_aliases (
-                    source_id INTEGER PRIMARY KEY REFERENCES sources(id) ON DELETE CASCADE,
-                    parent_id INTEGER NOT NULL REFERENCES sources(id) ON DELETE CASCADE,
-                    scope TEXT NOT NULL,
-                    CHECK (source_id <> parent_id)
-                )
-            """)
 
     def _entry(self, row, active_id):
         path = Path(row["linux_root"])
@@ -269,7 +257,7 @@ class LibraryRegistry:
                     resolve_directory(parent["linux_root"], scope)
                     return parent["id"], scope
                 identity = (windows_path(root, self.distribution).replace("\\", "")
-                            if re.match(r"^/mnt/[a-z]/", str(root)) else str(root))
+                            if os.name == "nt" or re.match(r"^/mnt/[a-z]/", str(root)) else str(root))
                 if db.execute("SELECT 1 FROM sources WHERE identity=?", (identity,)).fetchone():
                     identity = "library-" + uuid4().hex
                 source_id = catalog.ensure_source(db, identity, root)
@@ -342,6 +330,5 @@ class LibraryRegistry:
                 db.execute("DELETE FROM ocr.ocr_chunks WHERE source_id=?", (source_id,))
             if "ocr_indexed_assets" in ocr_tables:
                 db.execute("DELETE FROM ocr.ocr_indexed_assets WHERE source_id=?", (source_id,))
-            db.execute("CREATE TABLE IF NOT EXISTS deleted_source_ids (id INTEGER PRIMARY KEY)")
             db.execute("INSERT INTO deleted_source_ids VALUES (?)", (source_id,))
             db.execute("DELETE FROM sources WHERE id=?", (source_id,))

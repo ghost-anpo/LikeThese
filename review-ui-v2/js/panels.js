@@ -30,10 +30,14 @@ export function applyPreferences() {
     control.setAttribute('aria-pressed', String(prefs.justified && !control.disabled));
   }
   document.body.classList.toggle('shield-on', prefs.shield);
+  if (prefs.sidebar < 112 && !sidebar.classList.contains('compact')) {
+    for (const menu of sidebar.querySelectorAll('.maintenance')) menu.open = false;
+  }
   sidebar.classList.toggle('compact', prefs.sidebar < 112);
   $('shield-toggle').classList.toggle('on', prefs.shield);
   $('shield-toggle').setAttribute('aria-pressed', String(prefs.shield));
   toggle('#theme-seg [data-theme]', 'theme', prefs.theme);
+  toggle('#shield-seg [data-shield-startup]', 'shieldStartup', prefs.shieldStartup);
   toggle('#fit-seg [data-fit], #quick-fit-pills [data-fit]', 'fit', prefs.fit);
   for (const [key, property] of Object.entries(rangeVars)) {
     document.documentElement.style.setProperty(property, prefs[key] + 'px');
@@ -155,10 +159,49 @@ export async function undoHistory(row) {
 }
 
 export function openSettings() {
-  if (settings.inert) togglePanel(settings, $('open-settings'));
+  if (settings.inert) $('open-settings').click();
 }
 
 export function initPanels(handlers) {
+  const menus = [...sidebar.querySelectorAll('.maintenance')];
+  function closeMenus(except) {
+    if (!sidebar.classList.contains('compact')) return;
+    for (const menu of menus) if (menu !== except) menu.open = false;
+  }
+  function positionMenu() {
+    if (!sidebar.classList.contains('compact')) return;
+    const menu = menus.find(item => item.open);
+    if (!menu) return;
+    const bottom = innerHeight - menu.querySelector('nav').offsetHeight - 10;
+    menu.style.setProperty('--menu-top', Math.max(10, Math.min(menu.getBoundingClientRect().top, bottom)) + 'px');
+  }
+  for (const menu of menus) {
+    menu.addEventListener('toggle', () => {
+      if (!menu.open || !sidebar.classList.contains('compact')) return;
+      closeMenus(menu);
+      positionMenu();
+    });
+  }
+  document.addEventListener('keydown', event => {
+    if (event.key !== 'Escape' || !sidebar.classList.contains('compact')) return;
+    const menu = menus.find(item => item.open);
+    if (!menu) return;
+    event.stopImmediatePropagation();
+    closeMenus();
+    menu.querySelector('summary').focus();
+  }, true);
+  document.addEventListener('click', event => closeMenus(event.target.closest('.maintenance > summary')?.parentElement));
+  sidebar.addEventListener('scroll', positionMenu);
+  window.addEventListener('resize', positionMenu);
+  for (const link of settings.querySelectorAll('[data-section]')) {
+    link.addEventListener('click', () => {
+      if (link.dataset.section === 'settings-models') $('models-settings').open = true;
+      const section = $(link.dataset.section);
+      section.tabIndex = -1;
+      section.focus({ preventScroll: true });
+      section.scrollIntoView({ block: 'start' });
+    });
+  }
   document.querySelectorAll('[data-setting]').forEach((control) =>
     control.addEventListener('change', () => setPreference(control.dataset.setting, control.checked)));
   actions = handlers;
@@ -181,7 +224,8 @@ export function initPanels(handlers) {
     toggle('[data-hfilter]', 'hfilter', historyKind);
     run(loadHistory);
   }));
-  for (const [key, selector] of [['fit', '#fit-seg [data-fit]'], ['theme', '#theme-seg [data-theme]']]) {
+  for (const [key, selector] of [['fit', '#fit-seg [data-fit]'], ['theme', '#theme-seg [data-theme]'],
+                                 ['shieldStartup', '#shield-seg [data-shield-startup]']]) {
     document.querySelectorAll(selector).forEach((control) =>
       control.addEventListener('click', () => setPreference(key, control.dataset[key])));
   }

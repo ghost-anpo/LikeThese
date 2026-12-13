@@ -1,6 +1,6 @@
 import { api, mediaURL } from './api.js';
 import { button, node, protectedItem, run, toast } from './dom.js';
-import { changes, prefs } from './state.js';
+import { changes, prefs, route } from './state.js';
 
 import { maintainAssets, maintenanceLabels } from './trash.js';
 
@@ -12,6 +12,7 @@ let invokingElement;
 export function closeContextMenu(restoreFocus = false) {
   if (menu.hidden) return;
   menu.hidden = true;
+  if (invokingElement?.getAttribute('aria-haspopup') === 'menu') invokingElement.setAttribute('aria-expanded', 'false');
   if (restoreFocus && invokingElement?.isConnected) invokingElement.focus({ preventScroll: true });
   invokingElement = undefined;
 }
@@ -25,23 +26,93 @@ export function bindContextMenu(element, entries) {
     const actions = entries(event);
     if (!actions?.length) return;
     event.preventDefault();
-    closeContextMenu();
-    invokingElement = event.target.closest('button, a, [tabindex]') || document.activeElement;
-    (element.closest('dialog[open]') || document.body).append(menu);
-    menu.replaceChildren(...actions.map(([label, handler]) => {
-      const control = button(label, () => {
-        closeContextMenu(true);
-        run(handler);
-      }, 'ctx-item');
-      control.setAttribute('role', 'menuitem');
-      return control;
-    }));
-    const anchor = element.getBoundingClientRect();
-    menu.hidden = false;
-    menu.style.left = Math.max(6, Math.min(event.clientX || anchor.left, innerWidth - menu.offsetWidth - 8)) + 'px';
-    menu.style.top = Math.max(6, Math.min(event.clientY || anchor.top, innerHeight - menu.offsetHeight - 8)) + 'px';
-    menu.firstElementChild.focus({ preventScroll: true });
+    const show = () => showContextMenu(element, event, actions);
+    // Some platforms send contextmenu on press, others on release.
+    if (rightPress && rightPress.area.contains(event.target)) {
+      rightPress.show = show;
+      return;
+    }
+    show();
   });
+}
+
+export function showContextMenu(element, event, actions) {
+  closeContextMenu();
+  invokingElement = event.target.closest('button, a, [tabindex]') || document.activeElement;
+  if (invokingElement?.getAttribute('aria-haspopup') === 'menu') invokingElement.setAttribute('aria-expanded', 'true');
+  (element.closest('dialog[open]') || document.body).append(menu);
+  menu.replaceChildren(...actions.map(([label, handler, shortcut]) => {
+    const control = button(label, () => {
+      closeContextMenu(true);
+      run(handler);
+    }, 'ctx-item');
+    if (shortcut) control.append(node('kbd', '', shortcut));
+    control.setAttribute('role', 'menuitem');
+    return control;
+  }));
+  const anchor = element.getBoundingClientRect();
+  menu.hidden = false;
+  menu.style.left = Math.max(6, Math.min(event.clientX || anchor.left, innerWidth - menu.offsetWidth - 8)) + 'px';
+  menu.style.top = Math.max(6, Math.min(event.clientY || anchor.top, innerHeight - menu.offsetHeight - 8)) + 'px';
+  menu.firstElementChild.focus({ preventScroll: true });
+}
+
+let rightPress;
+export function bindRightWheel(area, enabled, zoom) {
+  let suppressMenu = false;
+  window.addEventListener('mousedown', event => {
+    suppressMenu = false;
+    rightPress = event.button === 2 && area.contains(event.target) && enabled() ? { area } : null;
+  }, true);
+  window.addEventListener('mousemove', event => {
+    if (rightPress && !(event.buttons & 2)) rightPress = null;
+  }, true);
+  area.addEventListener('wheel', event => {
+    // WheelEvent.buttons can be zero even while the mouse button is down.
+    if (!(rightPress || (event.buttons & 2)) || !event.deltaY || !enabled()) return;
+    suppressMenu = true;
+    if (rightPress) rightPress.show = null;
+    zoom(event);
+  }, { passive: false, capture: true });
+  area.addEventListener('contextmenu', event => {
+    if (!suppressMenu || event.button !== 2) return;
+    event.preventDefault();
+    event.stopPropagation();
+    suppressMenu = false;
+  }, true);
+  window.addEventListener('mouseup', event => {
+    if (event.button !== 2) return;
+    if (!suppressMenu) rightPress?.show?.();
+    rightPress = null;
+  }, true);
+  function reset() {
+    rightPress = null;
+    suppressMenu = false;
+  }
+  window.addEventListener('blur', reset);
+  changes.addEventListener('route', reset);
+}
+
+export async function copyStaticImage(item, allowed, signal) {
+  if (item.previewOnly || protectedItem(item) || !allowed()) return;
+  if (!navigator.clipboard?.write || !window.ClipboardItem) {
+    return toast('浏览器不支持复制图片，可改用下载');
+  }
+  try {
+    // Start clipboard.write during the gesture, including in Safari.
+    const png = async () => {
+      const response = await fetch(mediaURL('/sanitized/' + item.sha256, { rating: route.rating, clipboard: 1 }),
+        { cache: 'no-store', signal });
+      if (!response.ok) throw new Error();
+      const blob = await response.blob();
+      if (blob.type !== 'image/png' || signal?.aborted || !allowed()) throw new Error();
+      return blob;
+    };
+    await navigator.clipboard.write([new window.ClipboardItem({ 'image/png': png() })]);
+    if (!signal?.aborted && allowed()) toast('已复制完整静态图，已去掉拍摄信息');
+  } catch {
+    if (!signal?.aborted && allowed()) toast('复制失败，请检查剪贴板权限或改用下载');
+  }
 }
 
 export async function locateFile(item) {
@@ -78,11 +149,11 @@ document.addEventListener('keydown', (event) => {
     const entries = [...menu.children];
     const current = entries.indexOf(document.activeElement);
     const next = { Home: 0, End: entries.length - 1, ArrowUp: current - 1, ArrowDown: current + 1 }[event.key];
-    entries[(next + entries.length) % entries.length].focus({ preventScroll: true });
+    entries[(next + entries.length) % entries.length].focus();
   } else if (event.key === 'Tab') closeContextMenu();
 }, true);
-document.addEventListener('scroll', () => closeContextMenu(), true);
-addEventListener('resize', () => closeContextMenu());
+document.addEventListener('scroll', event => { if (event.target !== menu) closeContextMenu(); }, true);
+window.addEventListener('resize', () => closeContextMenu());
 changes.addEventListener('route', () => closeContextMenu());
 changes.addEventListener('preferences', (event) => {
   if (event.detail === 'customContext' || event.detail === 'shield') closeContextMenu();

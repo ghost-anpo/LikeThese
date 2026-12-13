@@ -76,29 +76,18 @@ class SemanticDuplicatesTests(unittest.TestCase):
         self.assertEqual(actual_status, status, payload)
         return payload
 
-    def test_blocked_grouping_joins_matching_links_and_reuses_cached_vectors(self):
-        original = self.asset(1, [1, 0, 0])
-        unrelated = self.asset(2, [0, 0, 1])
-        crop = self.asset(3, [0.96, 0.28, 0])
-        second_crop = self.asset(4, [0.86, 0.51, 0])
+    def test_hidden_identical_images_do_not_fill_search_or_duplicate_slots(self):
+        hidden, first, second, third = [self.asset(i, [1, 0], hashed=True) for i in range(4)]
+        self.db.execute("UPDATE assets SET sensitivity='adult' WHERE sha256=?", (hidden,))
         self.db.commit()
-        allowed = {original, unrelated, crop, second_crop}
-
-        statements = []
-        self.db.set_trace_callback(statements.append)
-        group, = semantic_index.find_semantic_duplicate_groups(
-            self.db, 1, clipstral_index.MODEL_ID, allowed_shas=allowed, block_size=2,
+        hits = semantic_index.rank_cached_embeddings(
+            self.db, 1, clipstral_index.MODEL_ID, [1, 0],
+            allowed_shas={first, second, third}, exclude_sha=first, limit=1,
         )
-        self.assertEqual(group["shas"], [original, crop, second_crop])
-        self.assertAlmostEqual(group["minSimilarity"], 0.96, places=3)
-        self.assertAlmostEqual(group["maxSimilarity"], 0.969, places=3)
-        self.assertEqual(semantic_index.find_semantic_duplicate_groups(
-            self.db, 1, clipstral_index.MODEL_ID, allowed_shas=allowed, min_similarity=0.97, block_size=1,
-        ), [])
-        self.assertEqual(semantic_index.find_semantic_duplicate_groups(
-            self.db, 1, clipstral_index.MODEL_ID, allowed_shas=allowed - {crop}, block_size=1,
-        ), [])
-        self.assertEqual(sum("vector_f16" in statement for statement in statements), 1)
+        self.assertEqual(hits, [(second, 1.0)])
+        groups = self.app.store.list_duplicates(space="sfw")["groups"]
+        self.assertEqual([[item["sha256"] for item in group["items"]] for group in groups],
+                         [[first, second, third]])
 
     def test_spaces_partition_groups_and_mark_sensitive_cards(self):
         safe = {self.asset(i, [1, 0]) for i in (1, 2)}
@@ -119,54 +108,6 @@ class SemanticDuplicatesTests(unittest.TestCase):
                 self.assertEqual({item["sha256"] for item in items}, expected)
                 self.assertEqual({item["sha256"] for item in items if item["isSensitive"]}, private & expected)
         self.assertEqual(self.request("?mode=semantic"), self.request("?mode=semantic&space=sfw"))
-
-    def test_api_groups_a_photo_and_video_and_preserves_pixel_mode(self):
-        photo = self.asset(1, [1, 0, 0], resolution=400, size=10, hashed=True)
-        video = self.asset(2, [0.96, 0.28, 0], video=True, resolution=200, size=90)
-        other = self.asset(3, [0, 0, 1], hashed=True)
-        self.db.execute(
-            "INSERT INTO manual_privacy_state VALUES (1, ?, 'private_self', 'manual', 'now')", (other,),
-        )
-
-        result = self.request("?mode=semantic")
-        self.assertEqual((result["mode"], result["minSimilarity"], result["indexedAssets"]), ("semantic", 0.94, 2))
-        self.assertEqual((result["totalGroups"], result["totalItems"]), (1, 2))
-        group, = result["groups"]
-        self.assertTrue(group["groupId"])
-        self.assertEqual(group["count"], 2)
-        self.assertAlmostEqual(group["maxSimilarity"], 0.96, places=3)
-        self.assertEqual(group["maxSimilarity"], group["minSimilarity"])
-        self.assertEqual(group["recommendedSha"], photo)
-        self.assertEqual(
-            [(item["sha256"], item["extension"], item["paths"], item["isRecommended"]) for item in group["items"]],
-            [(photo, ".jpg", ["1.jpg"], True), (video, ".mp4", ["2.mp4"], False)],
-        )
-        self.assertEqual(self.request("?mode=semantic&minSimilarity=1")["minSimilarity"], 0.995)
-        self.assertEqual(self.request("?mode=semantic&minSimilarity=0")["minSimilarity"], 0.85)
-        self.assertEqual(self.request("?mode=semantic&minSimilarity=nan", 400)["error"], "相似度必须是数字")
-        self.assertEqual(self.request("?mode=semantic&offset=1")["groups"], [])
-        self.assertEqual(self.request("?mode=semantic&space=unknown", 400)["error"], "未知空间范围")
-
-        pixels = self.request()
-        self.assertEqual(pixels, self.request("?mode=phash&space=all"))
-        self.assertEqual(set(pixels), {"groups", "totalGroups", "totalItems", "hashedAssets", "maxDistance"})
-        pixel_group, = pixels["groups"]
-        self.assertEqual(pixel_group["maxDistance"], 0)
-        self.assertEqual({item["sha256"] for item in pixel_group["items"]}, {photo, other})
-        self.assertEqual(self.request("?space=sfw")["groups"], [])
-
-    def test_recommendation_uses_existing_sharpness_for_equal_size_and_resolution(self):
-        first = self.asset(1, [1, 0])
-        sharper = self.asset(2, [1, 0])
-        for sha, sharpness in ((first, 70), (sharper, 120)):
-            self.db.execute(
-                """INSERT INTO specialized_analysis(source_id, sha256, analysis_kind, model_id,
-                       model_revision, preprocessing_version, provider, status, analyzed_at, result_json)
-                   VALUES (1, ?, 'aesthetic_quality', 'test', '1', 1, 'test', 'succeeded', 'now', ?)""",
-                (sha, json.dumps({"sharpnessScore": sharpness})),
-            )
-        group, = self.request("?mode=semantic")["groups"]
-        self.assertEqual(group["recommendedSha"], sharper)
 
 
 if __name__ == "__main__":

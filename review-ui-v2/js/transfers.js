@@ -166,7 +166,7 @@ function previewDetails(batch) {
   if (batch.duplicates) content.append(node('p', '', '来源图库里另有 ' + number(batch.duplicates) + ' 份相同副本，会一起移走。'));
   const evidence = [
     ['metadata', '拍摄信息'], ['organization', '人工分类'], ['privacy', '隐私标记'],
-    ['notes', '备注'], ['analysis', '模型分析'], ['ocr', '识别出的文字'],
+    ['notes', '备注'], ['analysis', '模型识别'], ['ocr', '识别出的文字'],
   ];
   const present = (list) => list.filter(([key]) => batch.carryCounts[key])
     .map(([key, text]) => text + ' ' + number(batch.carryCounts[key])).join(' · ');
@@ -174,7 +174,7 @@ function previewDetails(batch) {
   if (carried) content.append(node('p', '', '会带过去：' + carried));
   const faces = batch.carryCounts.faces || 0;
   const skipped = [
-    ['history', '操作历史'], ['archives', '归档记录'], ['trash', '回收站记录'], ['livePhotos', '实况照片配对'],
+    ['history', '操作历史'], ['trash', '回收站记录'], ['livePhotos', '实况照片配对'],
   ];
   const left = present(skipped);
   if (left) content.append(node('p', 'work-muted', '不会带过去：' + left));
@@ -219,7 +219,7 @@ async function configure(context, libraries) {
   const selectedChoice = choice('radio', 'selection', '已选的 ' + number(selected.length) + ' 张', 'selected');
   selectedChoice.input.disabled = !selected.length;
   selectedChoice.input.checked = Boolean(selected.length);
-  const templateLabel = '此模板全部匹配（' +
+  const templateLabel = '此相册全部匹配（' +
     (threshold === undefined ? '' : Math.round(Number(threshold) * 100) + '%，') + number(count) + ' 张）';
   const templateChoice = choice('radio', 'selection', templateLabel, 'template');
   templateChoice.input.checked = !selected.length;
@@ -238,7 +238,7 @@ async function configure(context, libraries) {
   folderName.autocomplete = 'off';
   const newFolder = label('新文件夹名称', folderName);
   newFolder.hidden = true;
-  const remember = choice('checkbox', 'remember', '记住为 ' + (template?.name || '') + ' 模板的去向');
+  const remember = choice('checkbox', 'remember', '记住为 ' + (template?.name || '') + ' 相册的去向');
   remember.input.checked = Boolean(target.value);
   const keep = choice('radio', 'placement', '保留来源目录', 'keep');
   const flat = choice('radio', 'placement', '展平', 'flat');
@@ -345,7 +345,7 @@ async function configure(context, libraries) {
   dialog.replaceChildren(heading(), form, output, footer);
   dialog.oncancel = null;
   if (!libraries.some(({ offline }) => !offline)) {
-    form.replaceChildren(node('p', '', '还没有别的图库可以移过去。可以在界面设置里添加一个。'));
+    form.replaceChildren(node('p', '', '还没有别的图库可以移过去。可以在设置里添加一个。'));
   }
   buttons();
   if (target.value) await loadFolders(remembered?.scope);

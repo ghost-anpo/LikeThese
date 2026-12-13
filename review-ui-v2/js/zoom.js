@@ -6,6 +6,7 @@ export function imageZoom(stage, label, fitButton, actualButton) {
   let fitted = true;
   let drag;
   let originalSide = 0;
+  let pendingView;
 
   function dimensions() {
     const width = picture.naturalWidth;
@@ -27,6 +28,14 @@ export function imageZoom(stage, label, fitButton, actualButton) {
       label.textContent = '';
       fitButton.hidden = actualButton.hidden = true;
       return;
+    }
+    if (pendingView) {
+      const [w, h] = dimensions();
+      fitted = false;
+      scale = Math.min(8, fitScale() * pendingView.factor);
+      x = pendingView.x * w * scale;
+      y = pendingView.y * h * scale;
+      pendingView = undefined;
     }
     if (fitted) scale = fitScale();
     const [width, height] = dimensions();
@@ -65,8 +74,14 @@ export function imageZoom(stage, label, fitButton, actualButton) {
     const rect = stage.getBoundingClientRect();
     const pointX = event.clientX - rect.left - rect.width / 2;
     const pointY = event.clientY - rect.top - rect.height / 2;
+    rescale(scale * Math.exp(-delta / 300), pointX, pointY);
+  }
+
+  function rescale(value, pointX = 0, pointY = 0) {
+    if (!picture?.naturalWidth) return;
+    pendingView = undefined;
     const previous = scale;
-    const next = Math.min(8, Math.max(fitScale(), previous * Math.exp(-delta / 300)));
+    const next = Math.min(8, Math.max(fitScale(), value));
     fitted = next <= fitScale();
     scale = next;
     x = pointX - (pointX - x) * next / previous;
@@ -100,7 +115,10 @@ export function imageZoom(stage, label, fitButton, actualButton) {
   stage.addEventListener('wheel', wheel, { passive: false });
   stage.addEventListener('dblclick', (event) => {
     if (event.target !== picture || !picture.naturalWidth) return;
-    if (fitted) actual(); else fit();
+    if (!fitted) return fit();
+    const rect = stage.getBoundingClientRect();
+    rescale(scale < 1 ? 1 : 2, event.clientX - rect.left - rect.width / 2,
+      event.clientY - rect.top - rect.height / 2);
   });
   stage.addEventListener('pointerdown', pointerDown);
   stage.addEventListener('pointermove', pointerMove);
@@ -122,9 +140,16 @@ export function imageZoom(stage, label, fitButton, actualButton) {
   }
 
   return {
-    fit, actual,
+    fit, actual, step: factor => rescale(scale * factor),
     isFitted: () => fitted,
-    set(element, fullSide = 0) {
+    snapshot() {
+      if (pendingView) return pendingView;
+      if (fitted || !picture?.naturalWidth) return;
+      const [w, h] = dimensions();
+      return { x: x / (w * scale), y: y / (h * scale), factor: scale / fitScale() };
+    },
+    set(element, fullSide = 0, view) {
+      pendingView = view;
       clearDrag();
       originalSide = fullSide;
       fitted = true;
@@ -132,10 +157,12 @@ export function imageZoom(stage, label, fitButton, actualButton) {
       bindPicture(element);
     },
     updateSize(fullSide) {
+      pendingView = this.snapshot();
       originalSide = fullSide;
       paint();
     },
     replace(element) {
+      pendingView = this.snapshot();
       originalSide = 0;
       bindPicture(element);
     }

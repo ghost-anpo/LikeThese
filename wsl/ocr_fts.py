@@ -12,6 +12,8 @@ from contextlib import closing
 from pathlib import Path
 
 import catalog
+from library_scope import worker_connection
+from worker_handoff import ResultBatches
 import text_scanner
 
 ENGINE = "PP-OCRv6-medium"
@@ -19,13 +21,14 @@ INSTALL_ROOT = Path.home() / ".local/share/image-library"
 
 
 def index_text(
-    database: str, source_identity: str, source_root: Path, categories: list[str], limit: int,
+    database: str, source_identity: str, source_root: Path, categories: list[str], limit: int, worker_run: Path,
 ) -> int:
     source_root = source_root.expanduser().resolve(strict=True)
     if not source_root.is_dir():
         raise ValueError("source root must be a directory")
-    connection, _ = catalog.connect_database(database)
-    with closing(connection):
+    with closing(worker_connection(database, readonly=True)) as connection, ResultBatches(
+        connection, worker_run, ("asset_ocr_text",)
+    ) as results:
         source_id = catalog.get_source_id(connection, source_identity)
         placeholders = ", ".join("?" for _ in categories)
         rows = connection.execute(
@@ -48,7 +51,6 @@ def index_text(
                 model_root / "rec" / text_scanner.RECOGNITION_MODEL_REVISION,
             )
             for start in range(0, len(rows), 25):
-                batch = []
                 for (sha,) in rows[start:start + 25]:
                     try:
                         path = None
@@ -64,20 +66,17 @@ def index_text(
                             raise FileNotFoundError(sha)
                         lines, _ = engine.extract_lines_adaptive(text_scanner.load_image_bgr(path))
                         full_text = "\n".join(line["text"].strip() for line in lines if line["text"].strip())
-                        batch.append((source_id, sha, full_text, len(full_text), ENGINE, catalog.utc_now()))
                     except Exception as error:
                         counts["failed"] += 1
                         print(f"OCR failed for {sha[:12]} ({type(error).__name__})", file=sys.stderr)
-                with connection:
-                    connection.executemany(
-                        """INSERT INTO asset_ocr_text(source_id, sha256, full_text, text_len, engine, indexed_at)
-                           VALUES (?, ?, ?, ?, ?, ?)
-                           ON CONFLICT(source_id, sha256) DO UPDATE SET full_text = excluded.full_text,
-                               text_len = excluded.text_len, engine = excluded.engine,
-                               indexed_at = excluded.indexed_at""",
-                        batch,
-                    )
-                counts["indexed"] += len(batch)
+                    else:
+                        with results.writing():
+                            results.db.execute(
+                                """INSERT INTO asset_ocr_text(source_id, sha256, full_text, text_len, engine, indexed_at)
+                                   VALUES (?, ?, ?, ?, ?, ?)""",
+                                (source_id, sha, full_text, len(full_text), ENGINE, catalog.utc_now()),
+                            )
+                        counts["indexed"] += 1
                 print(json.dumps(dict(counts, status="progress")), flush=True)
         print(json.dumps(dict(counts, status="complete")), flush=True)
         return int(counts["failed"] > 0)
@@ -86,6 +85,7 @@ def index_text(
 def main() -> int:
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--database", required=True)
+    parser.add_argument("--worker-run", required=True, type=Path)
     parser.add_argument("--source-identity", required=True)
     parser.add_argument("--source-root", type=Path, required=True)
     parser.add_argument("--categories", default="screenshot,document,meme")
@@ -100,8 +100,7 @@ def main() -> int:
     if sys.prefix == sys.base_prefix and os.access(python, os.X_OK):
         os.execv(python, [str(python), str(Path(__file__).resolve()), *sys.argv[1:]])
     try:
-        with text_scanner.exclusive_process_lock(INSTALL_ROOT / "locks/text-scan.lock"):
-            return index_text(**vars(arguments))
+        return index_text(**vars(arguments))
     except (OSError, ValueError, RuntimeError, sqlite3.Error) as error:
         parser.error(str(error))
 

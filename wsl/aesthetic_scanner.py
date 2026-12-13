@@ -14,12 +14,13 @@ import json
 import math
 import os
 from pathlib import Path
+from rendered_pixels import visible_pixels
 import sys
 import time
 from typing import Any
 
 import numpy as np
-from PIL import Image, ImageOps
+from PIL import Image
 
 try:
     import pillow_heif
@@ -30,6 +31,9 @@ except Exception:
 import catalog
 from batch_prefetch import prefetch_batches
 import hq_cache
+from library_scope import worker_connection
+from platform_compat import local_model, torch_device, torch_inference_dtype, worker_model_root
+from worker_handoff import ResultBatches
 import timing_events
 
 ANALYSIS_KIND = "aesthetic_quality"
@@ -91,10 +95,12 @@ def _decode_one(row: dict[str, Any], preview_root: str) -> tuple[dict[str, Any],
         return row, None, None, "源文件或预览图不存在"
     try:
         with Image.open(path) as img:
-            img = ImageOps.exif_transpose(img).convert("RGB")
+            img = visible_pixels(img)
             rgb = np.asarray(img)
             tech = _compute_technical_metrics(rgb)
             return row, img, tech, None
+    except Image.DecompressionBombError:
+        return row, None, None, timing_events.IMAGE_TOO_LARGE
     except Exception as exc:
         return row, None, None, f"解码失败: {exc}"
 
@@ -151,7 +157,8 @@ def run_analyze(args: argparse.Namespace) -> int:
     import torch
     from aesthetic_predictor_v2_5 import convert_v2_5_from_siglip
 
-    connection, _ = catalog.connect_database(args.database)
+    connection = worker_connection(args.database, readonly=True)
+    results = ResultBatches(connection, args.worker_run, ("specialized_analysis",))
     try:
         source_row = connection.execute(
             "SELECT id, linux_root FROM sources WHERE identity = ?",
@@ -169,8 +176,8 @@ def run_analyze(args: argparse.Namespace) -> int:
             print("Aesthetic quality scan: 0 pending item(s); everything up to date.")
             return 0
 
-        device = "cuda" if torch.cuda.is_available() else "cpu"
-        dtype = torch.bfloat16 if device == "cuda" else torch.float32
+        device = torch_device(torch)
+        dtype = torch_inference_dtype(torch, device)
 
         timing_events.emit(
             type="stage", task="aesthetic-scan", analysisKind=ANALYSIS_KIND,
@@ -178,6 +185,8 @@ def run_analyze(args: argparse.Namespace) -> int:
         )
         t_load = time.perf_counter()
         model, preprocessor = convert_v2_5_from_siglip(
+            predictor_name_or_path=worker_model_root() / "aesthetic/aesthetic_predictor_v2_5.pth",
+            encoder_model_name=local_model("aesthetic/siglip", "google/siglip-so400m-patch14-384"),
             low_cpu_mem_usage=True,
             trust_remote_code=True,
         )
@@ -211,23 +220,28 @@ def run_analyze(args: argparse.Namespace) -> int:
             now = now_iso()
 
             for row, img, tech, err in decoded:
+                if err == timing_events.IMAGE_TOO_LARGE:
+                    timing_events.skip_large_image(row["sha256"])
+                    processed += 1
+                    continue
                 if err or img is None or tech is None:
                     failed += 1
                     processed += 1
-                    connection.execute(
-                        """
-                        INSERT INTO specialized_analysis (
-                            source_id, sha256, analysis_kind, model_id, model_revision,
-                            preprocessing_version, result_schema_version, provider,
-                            status, error, result_json, analyzed_at
-                        ) VALUES (?, ?, ?, ?, ?, 1, 1, ?, 'error', ?, '{}', ?)
-                        ON CONFLICT(source_id, sha256, model_id, model_revision, preprocessing_version) DO UPDATE SET
-                            analysis_kind=excluded.analysis_kind,
-                            status='error', error=excluded.error,
-                            analyzed_at=excluded.analyzed_at
-                        """,
-                        (source_id, row["sha256"], ANALYSIS_KIND, MODEL_ID, MODEL_REVISION, device, err or "decode failed", now),
-                    )
+                    with results.writing():
+                        results.db.execute(
+                            """
+                            INSERT INTO specialized_analysis (
+                                source_id, sha256, analysis_kind, model_id, model_revision,
+                                preprocessing_version, result_schema_version, provider,
+                                status, error, result_json, analyzed_at
+                            ) VALUES (?, ?, ?, ?, ?, 1, 1, ?, 'error', ?, '{}', ?)
+                            ON CONFLICT(source_id, sha256, analysis_kind, model_id, model_revision, preprocessing_version) DO UPDATE SET
+                                analysis_kind=excluded.analysis_kind,
+                                status='error', error=excluded.error,
+                                analyzed_at=excluded.analyzed_at
+                            """,
+                            (source_id, row["sha256"], ANALYSIS_KIND, MODEL_ID, MODEL_REVISION, device, err or "decode failed", now),
+                        )
                 else:
                     valid_items.append((row, img, tech))
 
@@ -257,21 +271,22 @@ def run_analyze(args: argparse.Namespace) -> int:
                     processed += 1
                     img.close()
 
-                connection.executemany(
-                    """
-                    INSERT INTO specialized_analysis (
-                        source_id, sha256, analysis_kind, model_id, model_revision,
-                        preprocessing_version, result_schema_version, provider,
-                        status, error, result_json, analyzed_at
-                    ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
-                    ON CONFLICT(source_id, sha256, model_id, model_revision, preprocessing_version) DO UPDATE SET
-                        analysis_kind=excluded.analysis_kind,
-                        status='succeeded', error='', result_json=excluded.result_json,
-                        analyzed_at=excluded.analyzed_at
-                    """,
-                    rows_to_upsert,
-                )
-            connection.commit()
+                for row in rows_to_upsert:
+                    with results.writing():
+                        results.db.execute(
+                            """
+                            INSERT INTO specialized_analysis (
+                                source_id, sha256, analysis_kind, model_id, model_revision,
+                                preprocessing_version, result_schema_version, provider,
+                                status, error, result_json, analyzed_at
+                            ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+                            ON CONFLICT(source_id, sha256, analysis_kind, model_id, model_revision, preprocessing_version) DO UPDATE SET
+                                analysis_kind=excluded.analysis_kind,
+                                status='succeeded', error='', result_json=excluded.result_json,
+                                analyzed_at=excluded.analyzed_at
+                            """,
+                            row,
+                        )
             batch_failures = failed - failed_before_batch
             batch_successes = len(rows_to_upsert)
             if batch_failures:
@@ -301,15 +316,18 @@ def run_analyze(args: argparse.Namespace) -> int:
             if pace_sec > 0 and start + batch_size < total:
                 time.sleep(pace_sec)
 
+        results.close(publish=True)
         print(f"Aesthetic quality complete: succeeded={succeeded}; failed={failed}", flush=True)
         return 0 if failed == 0 else 2
     finally:
+        results.close(publish=False)
         connection.close()
 
 
 def build_parser() -> argparse.ArgumentParser:
     parser = argparse.ArgumentParser(description="Aesthetic Predictor V2.5 + Sharpness scanner")
-    parser.add_argument("--database", default=str(Path.home() / ".local/share/image-library/catalog.sqlite3"))
+    parser.add_argument("--database", required=True)
+    parser.add_argument("--worker-run", required=True, type=Path)
     sub = parser.add_subparsers(dest="command", required=True)
     analyze = sub.add_parser("analyze")
     analyze.add_argument("--source-identity", required=True)

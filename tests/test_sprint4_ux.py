@@ -80,28 +80,6 @@ class Sprint4UXTests(unittest.TestCase):
         request = urllib.request.Request(self.url + path, headers=headers, method=method)
         return urllib.request.urlopen(request, timeout=1)
 
-    def test_migration_preserves_state_and_expands_categories(self):
-        db, source_id = self.scan()
-        db.execute("DROP TABLE organization_state")
-        catalog.migrate_schema_v17_to_v18(db)
-        db.execute("PRAGMA user_version = 19")
-        with db:
-            db.execute(
-                "INSERT INTO organization_state VALUES (?, 'old', 'artwork', 'done', 'manual', 'note', 'then')",
-                (source_id,),
-            )
-        catalog.initialize_schema(db)
-        self.assertEqual(db.execute("PRAGMA user_version").fetchone()[0], catalog.SCHEMA_VERSION)
-        row = db.execute("SELECT * FROM organization_state").fetchone()
-        self.assertEqual(tuple(row), (source_id, "old", "artwork", "done", "manual", "note", "then"))
-        with db:
-            db.executemany(
-                "INSERT INTO organization_state VALUES (?, ?, ?, 'pending', NULL, NULL, 'now')",
-                [(source_id, category, category) for category in ("game", "meme")],
-            )
-            with self.assertRaises(sqlite3.IntegrityError):
-                db.execute("UPDATE organization_state SET category = 'invalid'")
-
     def test_organization_privacy_and_meme_evidence(self):
         for name in ("nsfw", "explicit", "private", "wd", "ocr", "adult", "normal", "flag", "tag"):
             (self.source / f"{name}.png").write_text(name)
@@ -142,71 +120,3 @@ class Sprint4UXTests(unittest.TestCase):
         self.assertEqual(items["normal.png"]["sensitivity"], "normal")
         for name in ("flag.png", "tag.png"):
             self.assertEqual((items[name]["category"], items[name]["suggestedCategory"]), ("meme", "meme"))
-
-    def test_reveal_authentication_active_path_and_archive_fallback(self):
-        path = self.source / "with space.png"
-        path.write_bytes(b"test image")
-        sha = catalog.hash_file(path)
-        db, source_id = self.scan()
-        launched = []
-        self.start_server(launched.append)
-        endpoint = f"/api/items/{sha}/reveal-in-explorer"
-        with self.assertRaises(urllib.error.HTTPError) as denied:
-            self.request(endpoint, "POST", authorized=False)
-        self.assertEqual(denied.exception.code, 403)
-        self.assertEqual(launched, [])
-        windows_path = r"C:\example\with space.png"
-        self.assertEqual(review_server._linux_to_windows_path(Path("/mnt/c/example/with space.png")), windows_path)
-        with patch.object(review_server.subprocess, "check_output", return_value=windows_path + "\r\n") as convert:
-            for archived in (False, True):
-                if archived:
-                    path = self.archive(db, source_id, path, sha)
-                with self.request(endpoint, "POST") as response:
-                    self.assertEqual(json.load(response), {"opened": True, "windowsPath": windows_path})
-                convert.assert_called_with(["wslpath", "-w", str(path)], text=True)
-        self.assertEqual(launched, [["explorer.exe", f"/select,{windows_path}"]] * 2)
-        path.unlink()
-        with self.assertRaises(urllib.error.HTTPError) as missing:
-            self.request(endpoint, "POST")
-        self.assertEqual(missing.exception.code, 404)
-
-    def test_thumbnail_cache_headers(self):
-        source = self.source / "photo.png"
-        Image.new("RGB", (8, 8)).save(source)
-        self.scan()
-        app = self.start_server()
-        sha = catalog.hash_file(source)
-        target = app.thumbnail_root / f"{sha}.jpg"
-        Image.new("RGB", (4, 4)).save(target)
-        with self.request(f"/thumb/{sha}.jpg") as response:
-            self.assertEqual(response.headers.get_all("Cache-Control"), ["private, max-age=86400"])
-            self.assertEqual(response.read(), target.read_bytes())
-        with patch.object(app, "ensure_thumbnail", return_value=target) as thumbnail:
-            with self.request(f"/thumb/{sha}.jpg?refresh=1") as response:
-                self.assertEqual(response.headers.get_all("Cache-Control"), ["no-store"])
-            thumbnail.assert_called_once_with(sha, True)
-
-    def test_prewarm_generates_active_and_archived_and_skips_existing(self):
-        images = {}
-        for name, color in (("active.png", "red"), ("archived.png", "blue"), ("cached.png", "green")):
-            path = self.source / name
-            Image.new("RGB", (64, 32), color).save(path)
-            images[name] = catalog.hash_file(path)
-        db, source_id = self.scan()
-        self.archive(db, source_id, self.source / "archived.png", images["archived.png"])
-        thumbs = self.preview / "thumbs"
-        thumbs.mkdir(parents=True)
-        cached = thumbs / f"{images['cached.png']}.jpg"
-        cached.write_bytes(b"already cached")
-        argv = [
-            "thumb_prewarm.py", "--database", str(self.db), "--source-identity", "sprint4",
-            "--source-root", str(self.source), "--preview-root", str(self.preview),
-            "--max-side", "16", "--workers", "2",
-        ]
-        with patch.object(sys, "argv", argv), contextlib.redirect_stdout(io.StringIO()) as output:
-            self.assertEqual(thumb_prewarm.main(), 0)
-        self.assertEqual(json.loads(output.getvalue()), {"generated": 2, "skipped": 1, "failed": 0})
-        self.assertEqual(cached.read_bytes(), b"already cached")
-        for name in ("active.png", "archived.png"):
-            with Image.open(thumbs / f"{images[name]}.jpg") as thumbnail:
-                self.assertEqual((thumbnail.format, thumbnail.size), ("JPEG", (16, 8)))

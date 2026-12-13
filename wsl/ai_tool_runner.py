@@ -8,7 +8,9 @@ import json
 from pathlib import Path
 import sqlite3
 import subprocess
+import os
 import sys
+from tempfile import TemporaryDirectory
 import time
 
 from PIL import Image
@@ -19,6 +21,7 @@ import hq_cache
 import input_provenance
 from input_provenance import AnalysisOutput
 import timing_events
+from worker_handoff import ResultBatches, WorkerHandoff
 
 
 def upgrade_options(parameters):
@@ -33,12 +36,12 @@ def upgrade_options(parameters):
     return tier, int(width)
 
 
-def default_command(manager, spec, parameters, limit):
+def default_command(manager, spec, parameters, limit, *, python=None):
     classification = catalog.normalize_classification_scope(
         parameters.get("classification"), spec.default_classification,
     )
     command = [
-        sys.executable, str(Path(__file__).resolve()), spec.id,
+        python or ("/usr/bin/python3" if os.name == "nt" else sys.executable), str(Path(__file__).resolve()), spec.id,
         "--database", manager.database, "--source-identity", manager.source_identity,
         "--source-root", manager._source_linux_root(), "--preview-root", manager.preview_root,
         "--classification", classification, "--limit", str(limit),
@@ -56,8 +59,14 @@ def dependencies(*modules):
     return [module for module in modules if importlib.util.find_spec(module) is None]
 
 
+def prepare_tool_catalog(database, spec):
+    with closing(worker_connection(database)) as db, db:
+        spec.setup(db)
+        db.execute(input_provenance.SCHEMA)
+
+
 def run_tool(spec, database, source_identity, source_root, preview_root, limit=0, workers=4,
-             classification=None, source_tier=None, processed_width=None, hq_cache_root=None):
+             classification=None, source_tier=None, processed_width=None, hq_cache_root=None, worker_run=None):
     if limit < 0 or workers < 1 or (limit == 0 and not spec.allow_full):
         raise ValueError("invalid limit or worker count")
     source_tier, processed_width = upgrade_options({"sourceTier": source_tier, "processedWidth": processed_width})
@@ -65,15 +74,23 @@ def run_tool(spec, database, source_identity, source_root, preview_root, limit=0
     counts = dict(attempted=0, indexed=0, failed=0, hq=0, thumbnail=0, original=0)
     started = time.monotonic()
     database = Path(database).expanduser().resolve(strict=True)
-    errors = (OSError, ValueError, Image.DecompressionBombError, subprocess.SubprocessError)
+    if worker_run is None:
+        prepare_tool_catalog(database, spec)
+        with TemporaryDirectory(prefix="image-library-tool-") as directory:
+            run = Path(directory) / "worker"
+            handoff = WorkerHandoff(database, run)
+            command, _ = handoff.prepare(["--database", str(database)], {})
+            with handoff.collecting():
+                return run_tool(spec, command[1], source_identity, source_root, preview_root, limit,
+                                workers, classification, source_tier, processed_width, hq_cache_root, run)
+    errors = (OSError, ValueError, subprocess.SubprocessError)
     timing = dict(analysis_kind=spec.module, task=spec.id, profile_key=spec.id)
-    with closing(worker_connection(database)) as db:
+    with closing(worker_connection(database, readonly=True)) as db, ResultBatches(
+        db, worker_run, ("asset_color_spectrum", "ai_input_provenance")
+    ) as output:
         db.row_factory = sqlite3.Row
         db.execute("PRAGMA foreign_keys=ON")
         source_id = catalog.get_source_id(db, source_identity)
-        spec.setup(db)
-        db.execute(input_provenance.SCHEMA)
-        db.commit()
         pending = spec.pending(db, source_id, classification, source_tier, processed_width)
         total = min(len(pending), limit) if limit else len(pending)
         if total and spec.prepare is not None:
@@ -113,6 +130,8 @@ def run_tool(spec, database, source_identity, source_root, preview_root, limit=0
                             output.result, provenance, *output.processed_size,
                         )
                         return result
+                except Image.DecompressionBombError:
+                    return timing_events.IMAGE_TOO_LARGE
                 except errors:
                     continue
             return None
@@ -128,26 +147,29 @@ def run_tool(spec, database, source_identity, source_root, preview_root, limit=0
                     jobs[sha] = executor.submit(analyze, sha, originals)
                 results = [(sha, job.result()) for sha, job in jobs.items()]
                 seconds_per_item = (time.monotonic() - batch_started) / len(batch)
-                with db:
-                    db.execute("BEGIN IMMEDIATE")
-                    for sha, result in results:
-                        counts["attempted"] += 1
-                        status = "succeeded"
-                        if result is None:
-                            counts["failed"] += 1
-                            status = "failed"
-                        elif db.execute("SELECT 1 FROM assets WHERE source_id=? AND sha256=? AND state='active'",
-                                        (source_id, sha)).fetchone():
-                            spec.save(db, source_id, sha, result)
-                            input_provenance.save_provenance(db, source_id, sha, spec.id, result)
-                            counts["indexed"] += 1
-                            tier = result["input_provenance"]["source_tier"]
-                            counts["hq" if tier == "hq_cache" else tier] += 1
-                        else:
-                            counts["skipped"] = counts.get("skipped", 0) + 1
-                            status = "skipped"
-                        timing_events.item(**timing, index=counts["attempted"], total=total,
-                                           status=status, seconds=seconds_per_item)
+                for sha, result in results:
+                    counts["attempted"] += 1
+                    status = "succeeded"
+                    if result == timing_events.IMAGE_TOO_LARGE:
+                        counts["skipped"] = counts.get("skipped", 0) + 1
+                        status = "skipped"
+                    elif result is None:
+                        counts["failed"] += 1
+                        status = "failed"
+                    elif db.execute("SELECT 1 FROM assets WHERE source_id=? AND sha256=? AND state='active'",
+                                    (source_id, sha)).fetchone():
+                        with output.writing():
+                            spec.save(output.db, source_id, sha, result)
+                            input_provenance.save_provenance(output.db, source_id, sha, spec.id, result)
+                        counts["indexed"] += 1
+                        tier = result["input_provenance"]["source_tier"]
+                        counts["hq" if tier == "hq_cache" else tier] += 1
+                    else:
+                        counts["skipped"] = counts.get("skipped", 0) + 1
+                        status = "skipped"
+                    timing_events.item(**timing, index=counts["attempted"], total=total,
+                                       status=status, seconds=seconds_per_item, sha256=sha,
+                                       error_code=timing_events.IMAGE_TOO_LARGE if result == timing_events.IMAGE_TOO_LARGE else "")
                 print(json.dumps(counts), flush=True)
     elapsed = time.monotonic() - started
     timing_events.run(**timing, status="failed" if counts["failed"] else "succeeded", total_seconds=elapsed)
@@ -162,6 +184,7 @@ def main(tool=None):
     if tool is None:
         parser.add_argument("tool", choices=image_tools)
     parser.add_argument("--database", required=True)
+    parser.add_argument("--worker-run", required=True, type=Path)
     parser.add_argument("--source-identity", required=True)
     parser.add_argument("--source-root", required=True, type=Path)
     parser.add_argument("--preview-root", required=True, type=Path)

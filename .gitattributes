@@ -1,0 +1,2 @@
+start.cmd -text
+*.command text eol=lf

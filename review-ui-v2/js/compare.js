@@ -101,7 +101,7 @@ export function createComparison(items, actions) {
     panel.append(head, stage, info, controls);
     columns.append(panel);
     const pane = { label, panel, stage, status, name, cells, buttons: [privacy, classify, trash] };
-    stage.addEventListener('focus', () => activate(side));
+    panel.addEventListener('focusin', () => activate(side));
     stage.addEventListener('dblclick', () => factor > 1 ? reset() : zoom(2));
     stage.addEventListener('wheel', (event) => {
       if (event.ctrlKey || !pane.image?.naturalWidth || !event.deltaY) return;
@@ -222,7 +222,7 @@ export function createComparison(items, actions) {
     }
     show(pane, undefined, '正在读取图片…');
     try {
-      const detail = await latest(CHANNEL[side], (signal) => api('/api/items/' + item.sha256, { signal }));
+      const detail = await latest(CHANNEL[side], (signal) => api('/api/items/' + item.sha256 + '?rating=' + route.rating, { signal }));
       if (!detail || disposed || item !== items[side ? index : 0]) return;
       const merged = { ...item, ...detail, name: undefined };
       cache.set(item.sha256, merged);

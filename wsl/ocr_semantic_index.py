@@ -4,32 +4,35 @@
 from __future__ import annotations
 
 import argparse
-import fcntl
 import json
 import math
 import os
 import re
 import signal
+import shutil
 import sqlite3
 import sys
 import threading
+from tempfile import TemporaryDirectory
 import time
 from collections import Counter, defaultdict
 from collections.abc import Callable, Sequence, Set
-from contextlib import closing, nullcontext
+from contextlib import closing
 from datetime import datetime, timezone
 from pathlib import Path
 from typing import Any, NamedTuple
 
 import semantic_index
-from library_scope import shared_sha_sql, worker_connection
+from library_scope import restrict, shared_sha_sql, worker_connection
+from platform_compat import default_data_root, local_model, torch_device, torch_inference_dtype
+from worker_handoff import ResultBatches, WorkerHandoff
 import timing_events
 
 _VECTOR_MATRIX_LOCK = threading.Lock()
 _VECTOR_MATRIX_CACHE: dict[tuple[str, int, str], tuple[tuple, dict]] = {}
 
 DEFAULT_MODEL_ID = "Qwen/Qwen3-Embedding-0.6B"
-DEFAULT_INDEX_DB = Path.home() / ".local/share/image-library/ocr-semantic-index.sqlite3"
+DEFAULT_INDEX_DB = default_data_root() / "ocr-semantic-index.sqlite3"
 TASK = "ocr-semantic-index"
 ANALYSIS_KIND = "ocr_semantic_index"
 QUERY_INSTRUCTION = "Given a user search query, retrieve the OCR text that best matches it"
@@ -228,13 +231,11 @@ def dense_max_sim_ranking(
 class FusionChannels(NamedTuple):
     lexical: list[str]
     dense: list[str]
-    visual: list[str]
 
 
 def gate_fusion_channels(
     lexical: Sequence[tuple[str, float]], dense: Sequence[tuple[str, float]],
-    visual: Sequence[tuple[str, float]], *, min_visual_score: float = 0.18,
-    min_lexical_score: float = 0.05, min_dense_score: float = 0.20,
+    *, min_lexical_score: float = 0.05, min_dense_score: float = 0.20,
 ) -> tuple[FusionChannels, bool]:
     def passing(ranking: Sequence[tuple[str, float]], threshold: float) -> list[str]:
         return list(dict.fromkeys(sha for sha, score in ranking if math.isfinite(score) and score >= threshold))
@@ -242,32 +243,25 @@ def gate_fusion_channels(
     lexical_rank = passing(lexical, min_lexical_score)
     dense_top = max((score for _, score in dense if math.isfinite(score)), default=0.0)
     dense_leads = not lexical_rank and dense_top >= 0.42
-    visual_gate = min_visual_score
     if dense_leads:
-        visual_top = max((score for _, score in visual if math.isfinite(score)), default=0.0)
-        visual_gate = max(visual_gate, 0.26, visual_top - 0.08)
         min_dense_score = max(min_dense_score, dense_top - 0.12)
-    return FusionChannels(
-        lexical_rank, passing(dense, min_dense_score), passing(visual, visual_gate),
-    ), dense_leads
+    return FusionChannels(lexical_rank, passing(dense, min_dense_score)), dense_leads
 
 
 def fuse_ocr_and_visual(
     lexical: Sequence[tuple[str, float]], dense: Sequence[tuple[str, float]],
-    visual: Sequence[tuple[str, float]], *, query: str = "", limit: int = 20,
-    rrf_k: int = 60, exact_id_boost: float = 0.05, min_visual_score: float = 0.18,
+    *, query: str = "", limit: int = 20,
+    rrf_k: int = 60, exact_id_boost: float = 0.05,
     exact_matches: Set[str] | None = None, match_sources: dict[str, str] | None = None,
     clipstral_rank: Sequence[Any] = (),
 ) -> list[tuple[str, float]]:
     """Fuse only credible votes and report which channels contributed to each hit."""
-    channels, dense_leads = gate_fusion_channels(lexical, dense, visual, min_visual_score=min_visual_score)
+    channels, dense_leads = gate_fusion_channels(lexical, dense)
     clipstral_ids = list(dict.fromkeys(
         (item[0] if isinstance(item, (tuple, list)) else str(item)) for item in clipstral_rank
     ))
-    lexical_weight, dense_weight, visual_weight = (1.4, 1.6, 1.0) if dense_leads else (1.15, 1.0, 0.8)
-    if clipstral_ids:
-        visual_weight = 0.75
-    weights = (lexical_weight, dense_weight, visual_weight, 1.25)
+    lexical_weight, dense_weight = (1.4, 1.6) if dense_leads else (1.15, 1.0)
+    weights = (lexical_weight, dense_weight, 1.25)
     scores: defaultdict[str, float] = defaultdict(float)
     for weight, ranking in zip(weights, (*channels, clipstral_ids)):
         for rank, image_id in enumerate(ranking, 1):
@@ -280,13 +274,11 @@ def fuse_ocr_and_visual(
             scores[sha] += exact_id_boost
     ranked = sorted(scores.items(), key=lambda item: (-item[1], item[0]))[:max(0, limit)]
     if match_sources is not None:
-        lexical_shas, dense_shas, visual_shas = map(set, channels)
+        lexical_shas, dense_shas = map(set, channels)
         clipstral_shas = set(clipstral_ids)
         for sha, _ in ranked:
             if sha in clipstral_shas:
                 match_sources[sha] = "画面和文字" if sha in lexical_shas or sha in dense_shas else "高清画面"
-            elif sha in visual_shas:
-                match_sources[sha] = "画面和文字" if sha in lexical_shas or sha in dense_shas else "画面相符"
             else:
                 match_sources[sha] = (
                     "编号完全相符" if sha in lexical_shas and sha in verified
@@ -308,8 +300,10 @@ class Qwen3EmbeddingEncoder:
         if pooling not in {"last_token", "mean"}:
             raise ValueError("pooling must be last_token or mean")
         self.torch = torch
-        self.device = torch.device(device or ("cuda" if torch.cuda.is_available() else "cpu"))
-        self.dtype = torch.bfloat16 if self.device.type == "cuda" else torch.float32
+        self.device = torch.device(device or torch_device(torch))
+        self.dtype = torch_inference_dtype(torch, self.device.type)
+        if model_id == DEFAULT_MODEL_ID:
+            model_id = local_model("qwen3-text-embedding", model_id)
         self.max_length = max_length
         self.pooling = pooling
         started = time.perf_counter()
@@ -401,22 +395,47 @@ def _readonly(path: str | Path) -> sqlite3.Connection:
     return sqlite3.connect(Path(path).expanduser().resolve().as_uri() + "?mode=ro", uri=True)
 
 
-def _candidates(connection: sqlite3.Connection, source_id: int) -> dict[str, tuple[str, str | None]]:
+def has_searchable_text(connection, source_id, index_db):
+    """Smart albums need only the readiness bit, not all sidecar paths and counts."""
+    if source_id is None or not Path(index_db).expanduser().is_file():
+        return False
+    with closing(_readonly(index_db)) as index:
+        index.execute("BEGIN")
+        if not index.execute("SELECT 1 FROM sqlite_master WHERE name='ocr_indexed_assets'").fetchone():
+            return False
+        rows = index.execute(
+            "SELECT sha256 FROM ocr_indexed_assets WHERE source_id=? AND chunk_count>0", (source_id,))
+        # Probe a small indexed sample first. A stale index needs the full scope check.
+        sample = [row[0] for row in rows.fetchmany(32)]
+        if not sample:
+            return False
+        if _candidates(connection, source_id, sample=sample):
+            return True
+        remaining = {row[0] for row in rows}
+        return bool(remaining and remaining.intersection(_candidates(connection, source_id)))
+
+
+def _candidates(connection: sqlite3.Connection, source_id: int, *, sample=None) -> dict[str, tuple[str, str | None]]:
     shared = shared_sha_sql(getattr(connection, "sub_scope", ""), ":source_id", "s.sha256")
+    params = {"source_id": source_id}
+    probe = ""
+    if sample is not None:
+        probe = "AND s.sha256 IN (SELECT value FROM json_each(:sample))"
+        params["sample"] = json.dumps(sample)
     rows = connection.execute(
         semantic_index._IMAGE_PATHS_CTE + f"""
         SELECT s.sha256, json_extract(s.result_json, '$.ocrSidecar.relativePath'),
                json_extract(s.result_json, '$.ocrSidecar.artifactId')
         FROM specialized_analysis s
         JOIN (SELECT DISTINCT sha256 FROM image_paths) p ON p.sha256 = s.sha256
-        WHERE s.source_id = :source_id AND s.analysis_kind = 'text_safety_ocr'
+        WHERE s.source_id = :source_id {probe} AND s.analysis_kind = 'text_safety_ocr'
           AND s.status = 'succeeded'
           AND NOT ({shared})
           AND CASE WHEN json_valid(s.result_json)
                    THEN json_type(s.result_json, '$.ocrSidecar.relativePath') = 'text'
                    ELSE 0 END
         ORDER BY s.analyzed_at DESC, s.id DESC
-        """, {"source_id": source_id},
+        """, params,
     )
     candidates = {}
     for sha, path, artifact_id in rows:
@@ -509,11 +528,6 @@ def _write_asset(
     chunks: list[dict[str, Any]], vectors: Sequence[Sequence[float]], artifact_id: str | None = None,
 ) -> None:
     params = (source_id, sha)
-    index.execute(
-        "DELETE FROM ocr_lexical WHERE rowid IN (SELECT id FROM ocr_chunks WHERE source_id = ? AND sha256 = ?)",
-        params,
-    )
-    index.execute("DELETE FROM ocr_chunks WHERE source_id = ? AND sha256 = ?", params)
     for chunk_index, (chunk, vector) in enumerate(zip(chunks, vectors, strict=True)):
         row = index.execute(
             """INSERT INTO ocr_chunks
@@ -531,15 +545,90 @@ def _write_asset(
     )
 
 
+def initialize_index(path):
+    path.parent.mkdir(parents=True, exist_ok=True)
+    os.close(os.open(path, os.O_RDWR | os.O_CREAT, 0o600))
+    with closing(sqlite3.connect(path)) as index:
+        index.execute("PRAGMA journal_mode=WAL")
+        index.executescript(_INDEX_SCHEMA)
+        if "artifact_id" not in {row[1] for row in index.execute("PRAGMA table_info(ocr_indexed_assets)")}:
+            index.execute("ALTER TABLE ocr_indexed_assets ADD COLUMN artifact_id TEXT")
+
+
+def _sidecar_path(root, relative):
+    path = (root / relative.replace(chr(92), "/")).resolve()
+    if not path.is_relative_to(root):
+        raise ValueError("无效的文字识别文件路径")
+    return path
+
+
+def stage_index_sidecars(catalog_snapshot, index_snapshot, directory, command, source_id, scope):
+    source_identity = command[command.index("--source-identity") + 1]
+    model_id = command[command.index("--model-id") + 1] if "--model-id" in command else DEFAULT_MODEL_ID
+    limit = int(command[command.index("--limit") + 1]) if "--limit" in command else 0
+    with closing(worker_connection(catalog_snapshot, readonly=True)) as catalog_db:
+        if scope:
+            restrict(catalog_db, source_id, scope)
+        source_id, root = catalog_db.execute(
+            "SELECT id, linux_root FROM sources WHERE identity=?", (source_identity,)
+        ).fetchone()
+        candidates = _candidates(catalog_db, source_id)
+    source = Path(f"{root}.ocr").resolve()
+    with closing(_readonly(index_snapshot)) as index:
+        existing = _existing(index, source_id, model_id)
+    copied = 0
+    for sha, (relative, artifact) in candidates.items():
+        if limit and copied >= limit:
+            break
+        if "--force" not in command and artifact and existing.get(sha, (None, None))[1] == artifact:
+            continue
+        try:
+            path = _sidecar_path(source, relative)
+            mtime = path.stat().st_mtime_ns
+            unchanged = "--force" not in command and not artifact and existing.get(sha) == (mtime, None)
+            target = _sidecar_path(directory, relative)
+            target.parent.mkdir(parents=True, exist_ok=True)
+            shutil.copy2(path, target)
+            copied += int(not unchanged)
+        except (FileNotFoundError, ValueError):
+            continue
+
+
+def _existing(index, source_id, model_id):
+    return {
+        sha: (mtime, artifact_id)
+        for sha, mtime, artifact_id in index.execute(
+            "SELECT sha256, sidecar_mtime_ns, artifact_id FROM ocr_indexed_assets WHERE source_id=? AND model_id=?",
+            (source_id, model_id),
+        )
+    }
+
+
 def build_index(
     database: str | Path, source_identity: str, index_db: str | Path, *,
     model_id: str = DEFAULT_MODEL_ID, limit: int = 0, batch_size: int = 16,
     performance_tier: str = "balanced", force: bool = False,
     encoder_factory: Callable[[str], Any] = Qwen3EmbeddingEncoder,
     should_stop: Callable[[], bool] = lambda: False,
+    worker_run: Path | None = None,
 ) -> dict[str, int]:
     if limit < 0 or batch_size < 1:
         raise ValueError("处理数量不能为负，批次大小必须大于零")
+    if worker_run is None:
+        with TemporaryDirectory(prefix="image-library-ocr-") as directory:
+            handoff = WorkerHandoff(database, Path(directory) / "run", index_database=index_db)
+            command, _ = handoff.prepare([
+                "--database", str(database), "--index-db", str(index_db), "--source-identity", source_identity,
+                "--model-id", model_id, "--limit", str(limit), *(["--force"] if force else []),
+            ], {})
+            catalog_snapshot = command[command.index("--database") + 1]
+            index_snapshot = command[command.index("--index-db") + 1]
+            with handoff.collecting():
+                return build_index(
+                    catalog_snapshot, source_identity, index_snapshot, model_id=model_id, limit=limit,
+                    batch_size=batch_size, performance_tier=performance_tier, force=force,
+                    encoder_factory=encoder_factory, should_stop=should_stop, worker_run=handoff.directory,
+                )
     pace = {"balanced": 0.03, "full": 0, "quiet": 0.08}[performance_tier]
     with closing(worker_connection(database, readonly=True)) as catalog_db:
         catalog_db.execute("BEGIN")
@@ -547,128 +636,97 @@ def build_index(
         if source is None:
             raise ValueError("图片库尚未建立目录索引")
         source_id, source_root = source
-        scope = getattr(catalog_db, "sub_scope", "")
         candidates = _candidates(catalog_db, source_id)
-    sidecar_root = Path(f"{source_root}.ocr").resolve()
-    path = Path(index_db).expanduser().resolve()
-    catalog_path = Path(database).expanduser().resolve()
-    if path == catalog_path or (path.exists() and path.samefile(catalog_path)):
-        raise ValueError("文字索引需使用独立的数据库")
-    if path.is_relative_to(Path(source_root).resolve()):
-        raise ValueError("文字索引需放在原图目录之外")
-    path.parent.mkdir(parents=True, exist_ok=True)
+    sidecar_root = worker_run / "ocr-input"
     stats = {"indexed": 0, "skipped": 0, "failed": 0}
     identity = {"analysis_kind": ANALYSIS_KIND, "task": TASK, "model_id": model_id}
-    with os.fdopen(os.open(path, os.O_RDWR | os.O_CREAT, 0o600), "rb") as lock_file:
-        fcntl.flock(lock_file, fcntl.LOCK_EX | fcntl.LOCK_NB)
-        with closing(sqlite3.connect(path)) as index:
-            index.execute("PRAGMA journal_mode = WAL")
-            index.executescript(_INDEX_SCHEMA)
-            if "artifact_id" not in {row[1] for row in index.execute("PRAGMA table_info(ocr_indexed_assets)")}:
-                index.execute("ALTER TABLE ocr_indexed_assets ADD COLUMN artifact_id TEXT")
-            existing = {
-                sha: (mtime, artifact_id)
-                for sha, mtime, artifact_id in index.execute(
-                    "SELECT sha256, sidecar_mtime_ns, artifact_id FROM ocr_indexed_assets "
-                    "WHERE source_id = ? AND model_id = ?", (source_id, model_id),
-                )
-            }
-            pending = []
-            for sha, (relative, artifact_id) in candidates.items():
-                if should_stop():
-                    break
-                if limit and len(pending) >= limit:
-                    break
-                if not force and artifact_id and existing.get(sha, (None, None))[1] == artifact_id:
-                    stats["skipped"] += 1
-                    continue
+    with closing(_readonly(index_db)) as index, ResultBatches(
+        index, worker_run, ("ocr_indexed_assets", "ocr_chunks", "ocr_lexical")
+    ) as results:
+        existing = _existing(index, source_id, model_id)
+        pending = []
+        for sha, (relative, artifact_id) in candidates.items():
+            if should_stop():
+                break
+            if limit and len(pending) >= limit:
+                break
+            if not force and artifact_id and existing.get(sha, (None, None))[1] == artifact_id:
+                stats["skipped"] += 1
+                continue
+            try:
+                sidecar = (sidecar_root / relative.replace("\\", "/")).resolve()
+                if not sidecar.is_relative_to(sidecar_root):
+                    raise ValueError("无效的文字识别文件路径")
+                mtime = sidecar.stat().st_mtime_ns
+            except (OSError, ValueError):
+                stats["failed"] += 1
+                continue
+            if not force and not artifact_id and existing.get(sha) == (mtime, None):
+                stats["skipped"] += 1
+                continue
+            pending.append((sha, sidecar, mtime, artifact_id))
+        total = len(pending)
+        print(f"文字索引：待处理 {total} 张，跳过 {stats['skipped']} 张，缺少识别结果 {stats['failed']} 张", flush=True)
+        encoder = None
+        current = 0
+        # Bound the number of images held while embedding their chunks.
+        asset_batch_size = min(batch_size, 50)
+        for start in range(0, total, asset_batch_size):
+            if should_stop():
+                break
+            assets = []
+            started = time.monotonic()
+            for sha, sidecar, mtime, artifact_id in pending[start:start + asset_batch_size]:
                 try:
-                    sidecar = (sidecar_root / relative.replace("\\", "/")).resolve()
-                    if not sidecar.is_relative_to(sidecar_root):
-                        raise ValueError("无效的文字识别文件路径")
-                    mtime = sidecar.stat().st_mtime_ns
+                    chunks = build_ocr_chunks(load_sidecar_lines(sidecar, expected_sha=sha))
+                    if sidecar.stat().st_mtime_ns != mtime:
+                        raise ValueError("文字识别文件已更新")
+                    assets.append((sha, mtime, chunks, artifact_id))
                 except (OSError, ValueError):
+                    assets.append((sha, mtime, None, artifact_id))
+            texts = [chunk["text"] for _, _, chunks, _ in assets if chunks for chunk in chunks]
+            vectors = []
+            if texts:
+                if encoder is None:
+                    load_started = time.monotonic()
+                    timing_events.stage(**identity, stage="load", state="start")
+                    encoder = encoder_factory(model_id)
+                    load_seconds = time.monotonic() - load_started
+                    timing_events.stage(**identity, stage="load", state="end", seconds=load_seconds)
+                    started += load_seconds
+                for offset in range(0, len(texts), batch_size):
+                    if should_stop():
+                        break
+                    vectors.extend(encoder.encode_documents(texts[offset:offset + batch_size], batch_size))
+            if should_stop():
+                break
+            if len(vectors) != len(texts):
+                raise ValueError("文字索引生成的结果数量不符")
+            offset = 0
+            for sha, mtime, chunks, artifact_id in assets:
+                if chunks is not None:
+                    end = offset + len(chunks)
+                    with results.writing():
+                        _write_asset(results.db, source_id, sha, mtime, model_id, chunks, vectors[offset:end], artifact_id)
+                    offset = end
+                else:
+                    results.item()
+            for sha, _, chunks, _ in assets:
+                current += 1
+                if chunks is None:
+                    status, error = "failed", "sidecar_unavailable"
                     stats["failed"] += 1
-                    continue
-                if not force and not artifact_id and existing.get(sha) == (mtime, None):
-                    stats["skipped"] += 1
-                    continue
-                pending.append((sha, sidecar, mtime, artifact_id))
-            total = len(pending)
-            print(f"文字索引：待处理 {total} 张，跳过 {stats['skipped']} 张，缺少识别结果 {stats['failed']} 张", flush=True)
-            encoder = None
-            current = 0
-            # Bound the number of images held while embedding their chunks.
-            asset_batch_size = min(batch_size, 50)
-            for start in range(0, total, asset_batch_size):
-                if should_stop():
-                    break
-                assets = []
-                started = time.monotonic()
-                for sha, sidecar, mtime, artifact_id in pending[start:start + asset_batch_size]:
-                    try:
-                        chunks = build_ocr_chunks(load_sidecar_lines(sidecar, expected_sha=sha))
-                        if sidecar.stat().st_mtime_ns != mtime:
-                            raise ValueError("文字识别文件已更新")
-                        assets.append((sha, mtime, chunks, artifact_id))
-                    except (OSError, ValueError):
-                        assets.append((sha, mtime, None, artifact_id))
-                texts = [chunk["text"] for _, _, chunks, _ in assets if chunks for chunk in chunks]
-                vectors = []
-                if texts:
-                    if encoder is None:
-                        load_started = time.monotonic()
-                        timing_events.stage(**identity, stage="load", state="start")
-                        encoder = encoder_factory(model_id)
-                        load_seconds = time.monotonic() - load_started
-                        timing_events.stage(**identity, stage="load", state="end", seconds=load_seconds)
-                        started += load_seconds
-                    for offset in range(0, len(texts), batch_size):
-                        if should_stop():
-                            break
-                        vectors.extend(encoder.encode_documents(texts[offset:offset + batch_size], batch_size))
-                if should_stop():
-                    break
-                if len(vectors) != len(texts):
-                    raise ValueError("文字索引生成的结果数量不符")
-                offset = 0
-                guard = closing(worker_connection(database)) if scope else nullcontext()
-                with guard as catalog_guard, (catalog_guard if catalog_guard else nullcontext()), index:
-                    allowed = {sha for sha, _, _, _ in assets}
-                    if catalog_guard is not None:
-                        # Keep the catalog stable until this independent OCR index transaction commits.
-                        catalog_guard.execute("BEGIN IMMEDIATE")
-                        shared = shared_sha_sql(scope, ":source_id", "p.sha256")
-                        allowed = {row[0] for row in catalog_guard.execute(
-                            semantic_index._IMAGE_PATHS_CTE + f"""
-                            SELECT DISTINCT p.sha256 FROM image_paths p
-                            JOIN json_each(:shas) wanted ON wanted.value=p.sha256
-                            WHERE NOT ({shared})
-                            """, {"source_id": source_id, "shas": json.dumps(sorted(allowed))},
-                        )}
-                    for sha, mtime, chunks, artifact_id in assets:
-                        if chunks is not None:
-                            end = offset + len(chunks)
-                            if sha in allowed:
-                                _write_asset(index, source_id, sha, mtime, model_id, chunks, vectors[offset:end], artifact_id)
-                            offset = end
-                for sha, _, chunks, _ in assets:
-                    current += 1
-                    if sha not in allowed:
-                        status, error = "skipped", "scope_changed"
-                        stats["skipped"] += 1
-                    elif chunks is None:
-                        status, error = "failed", "sidecar_unavailable"
-                        stats["failed"] += 1
-                    else:
-                        status, error = "succeeded", ""
-                        stats["indexed"] += 1
-                    timing_events.item(**identity, status=status, seconds=(time.monotonic() - started) / len(assets),
-                                       index=current, total=total, error_code=error, sha256=sha)
-                    if current % 50 == 0 or current == total:
-                        print(f"[{current}/{total}] 已建索引 {stats['indexed']} 张，未能读取 {stats['failed']} 张", flush=True)
-                if pace and current < total and not should_stop():
-                    time.sleep(pace)
+                else:
+                    status, error = "succeeded", ""
+                    stats["indexed"] += 1
+                timing_events.item(**identity, status=status, seconds=(time.monotonic() - started) / len(assets),
+                                   index=current, total=total, error_code=error, sha256=sha)
+                if current % 50 == 0 or current == total:
+                    print(f"[{current}/{total}] 已建索引 {stats['indexed']} 张，未能读取 {stats['failed']} 张", flush=True)
+            if pace and current < total and not should_stop():
+                time.sleep(pace)
+        if should_stop():
+            results.close(publish=False)
     return stats
 
 
@@ -805,7 +863,8 @@ def main() -> int:
     parser = argparse.ArgumentParser(description="为截图文字建立本地搜索索引")
     parser.add_argument("--database", required=True)
     parser.add_argument("--source-identity", required=True)
-    parser.add_argument("--index-db", default=DEFAULT_INDEX_DB)
+    parser.add_argument("--index-db", required=True)
+    parser.add_argument("--worker-run", required=True, type=Path)
     parser.add_argument("--model-id", default=DEFAULT_MODEL_ID)
     parser.add_argument("--limit", type=int, default=0)
     parser.add_argument("--batch-size", type=int, default=16)
@@ -825,7 +884,7 @@ def main() -> int:
     try:
         stats = build_index(args.database, args.source_identity, args.index_db, model_id=args.model_id,
                             limit=args.limit, batch_size=args.batch_size, performance_tier=args.performance_tier,
-                            force=args.force, should_stop=stop.is_set)
+                            force=args.force, should_stop=stop.is_set, worker_run=args.worker_run)
         status = "stopped" if stop.is_set() else "succeeded"
         ending = "已停止" if stop.is_set() else "已完成"
         print(f"{ending}：新建 {stats['indexed']} 张，跳过 {stats['skipped']} 张，"

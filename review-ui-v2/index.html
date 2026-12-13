@@ -3,7 +3,8 @@
 <head>
 <meta charset="UTF-8">
 <meta name="viewport" content="width=device-width, initial-scale=1.0">
-<title>个人相册</title>
+<title>图以类聚</title>
+<link rel="icon" type="image/svg+xml" href="/v2/favicon.svg">
 <link rel="stylesheet" href="/v2/styles.css">
 </head>
 <body data-fit="smart">
@@ -19,14 +20,16 @@
       <span class="label-text library-current">
         <strong id="library-name">个人相册</strong>
         <small id="library-path"></small>
+        <small id="library-scan" role="status" hidden></small>
       </span>
     </button>
     <section id="library-panel" class="library-panel" aria-label="图库切换" hidden>
       <div id="library-list" class="library-list"></div>
       <button type="button" class="library-add" id="library-add">＋ 添加文件夹</button>
       <form id="library-form" class="library-form" hidden>
-        <label class="work-field"><span>本地目录</span><input name="path" required placeholder="E:\Documents\iPad-Photos"></label>
+        <label class="work-field"><span>本地目录</span><input name="path" required aria-describedby="library-privacy" placeholder="粘贴图片文件夹的完整路径"></label>
         <label class="work-field"><span>显示名称</span><input name="name" maxlength="80"></label>
+        <div class="setting-note" id="library-privacy">添加后会扫描文件夹。<span id="library-unrated">请先确认未分级图片的显示方式。</span><button type="button" id="library-privacy-settings">查看分级设置</button></div>
         <button type="submit" class="cap-btn">添加并切换</button>
       </form>
     </section>
@@ -36,17 +39,13 @@
         <svg viewBox="0 0 24 24"><rect x="3" y="3" width="7" height="7" rx="1.5"/><rect x="14" y="3" width="7" height="7" rx="1.5"/><rect x="3" y="14" width="7" height="7" rx="1.5"/><rect x="14" y="14" width="7" height="7" rx="1.5"/></svg>
         <span class="label-text">图库</span>
       </button>
-      <button class="nav-item" data-view="albums" title="相册大厅">
+      <button class="nav-item" data-view="albums" title="相册">
         <svg viewBox="0 0 24 24"><path d="M4 19.5A2.5 2.5 0 0 1 6.5 17H20"/><path d="M6.5 2H20v20H6.5A2.5 2.5 0 0 1 4 19.5v-15A2.5 2.5 0 0 1 6.5 2z"/></svg>
-        <span class="label-text">相册大厅</span>
+        <span class="label-text">相册</span>
       </button>
       <button class="nav-item" data-view="people" title="人物">
         <svg viewBox="0 0 24 24"><circle cx="9" cy="7" r="4"/><path d="M3 21v-2a4 4 0 0 1 4-4h4a4 4 0 0 1 4 4v2"/><circle cx="17" cy="8" r="3"/><path d="M21 21v-2a3 3 0 0 0-2-2.8"/></svg>
         <span class="label-text">人物</span>
-      </button>
-      <button class="nav-item" data-view="review" title="争议复核">
-        <svg viewBox="0 0 24 24"><path d="M9 11l3 3L22 4"/><path d="M21 12v7a2 2 0 0 1-2 2H5a2 2 0 0 1-2-2V5a2 2 0 0 1 2-2h11"/></svg>
-        <span class="label-text">争议复核</span>
       </button>
     </nav>
 
@@ -69,10 +68,9 @@
         <svg class="maintenance-chevron" viewBox="0 0 24 24" aria-hidden="true"><path d="m9 6 6 6-6 6"/></svg>
       </summary>
       <nav class="nav-group maintenance-links" aria-label="维护与工具">
-        <button type="button" class="nav-item" data-view="insights" title="概览与去重">概览与去重</button>
-        <button type="button" class="nav-item" data-view="output" title="输出">输出</button>
-        <button type="button" class="nav-item" data-view="tasks" title="任务">任务</button>
-        <button type="button" class="nav-item" data-view="archive" title="归档">归档</button>
+        <button type="button" class="nav-item" data-view="review" title="分级复核">分级复核</button>
+        <button type="button" class="nav-item" data-view="insights" title="查重">查重</button>
+        <button type="button" class="nav-item" data-view="output" title="导出">导出</button>
         <button type="button" class="nav-item" data-view="trash" title="回收站">回收站</button>
       </nav>
     </details>
@@ -101,9 +99,14 @@
         <span class="label-text">操作历史</span>
         <span class="badge-pill accent" id="history-count" hidden>0</span>
       </button>
-      <button class="nav-item" id="open-settings" title="界面设置">
+      <button class="nav-item" data-view="tasks" title="图库状况">
+        <svg viewBox="0 0 24 24"><path d="M2 12h5l3-8 4 16 3-8h5"/></svg>
+        <span class="label-text">图库状况</span>
+        <span class="badge-pill" id="health-badge" hidden></span>
+      </button>
+      <button class="nav-item" id="open-settings" title="设置">
         <svg viewBox="0 0 24 24"><circle cx="12" cy="12" r="3"/><path d="M19.4 15a1.65 1.65 0 0 0 .33 1.82l.06.06a2 2 0 1 1-2.83 2.83l-.06-.06a1.65 1.65 0 0 0-1.82-.33 1.65 1.65 0 0 0-1 1.51V21a2 2 0 1 1-4 0v-.09A1.65 1.65 0 0 0 9 19.4a1.65 1.65 0 0 0-1.82.33l-.06.06a2 2 0 1 1-2.83-2.83l.06-.06a1.65 1.65 0 0 0 .33-1.82 1.65 1.65 0 0 0-1.51-1H3a2 2 0 1 1 0-4h.09A1.65 1.65 0 0 0 4.6 9a1.65 1.65 0 0 0-.33-1.82l-.06-.06a2 2 0 1 1 2.83-2.83l.06.06a1.65 1.65 0 0 0 1.82.33H9a1.65 1.65 0 0 0 1-1.51V3a2 2 0 1 1 4 0v.09a1.65 1.65 0 0 0 1 1.51 1.65 1.65 0 0 0 1.82-.33l.06-.06a2 2 0 1 1 2.83 2.83l-.06.06a1.65 1.65 0 0 0-.33 1.82V9c.26.6.85 1 1.51 1H21a2 2 0 1 1 0 4h-.09a1.65 1.65 0 0 0-1.51 1z"/></svg>
-        <span class="label-text">界面设置</span>
+        <span class="label-text">设置</span>
       </button>
     </div>
   </aside>
@@ -146,6 +149,7 @@
                 <button class="mini-chip" data-type="screenshot">截图</button>
                 <button class="mini-chip" data-type="artwork">绘画</button>
                 <button class="mini-chip" data-type="video">视频</button>
+                <button class="mini-chip" data-type="no-screenshot" title="只看已识别类型的非截图图片">排除截图</button>
                 <span class="flyout-sep"></span>
                 <button class="mini-chip" id="ocr-only-btn">有文字线索</button>
                 <button class="mini-chip" id="more-filters" aria-expanded="false">更多 ▾</button>
@@ -162,18 +166,27 @@
             </div>
           </div>
 
-          <!-- Sort & View hover -> compact single-row bar slides right -->
-          <div class="rail-item" data-flyout="sort">
-            <button class="rail-btn" aria-label="视图与排序">
-              <svg viewBox="0 0 24 24"><path d="M3 6h13M3 12h9M3 18h5M17 10v10M14 17l3 3 3-3"/></svg>
+          <div class="rail-item" data-flyout="browse">
+            <button class="rail-btn" aria-label="浏览方式" title="浏览方式">
+              <svg viewBox="0 0 24 24" aria-hidden="true"><rect x="3" y="3" width="7" height="7" rx="1.5"/><rect x="14" y="3" width="7" height="7" rx="1.5"/><rect x="3" y="14" width="7" height="7" rx="1.5"/><rect x="14" y="14" width="7" height="7" rx="1.5"/></svg>
             </button>
             <div class="flyout-strip">
               <div class="flyout-inner">
                 <button class="mini-chip active" data-browse="grid">网格</button>
                 <button class="mini-chip" data-browse="timeline">时间</button>
                 <button class="mini-chip" data-browse="list">清单</button>
-                <button class="mini-chip" data-browse="overview">全景</button>
-                <span class="flyout-sep"></span>
+                <button class="mini-chip" id="zoom-out" title="缩小，也可双指捏合" aria-label="缩小">−</button>
+                <button class="mini-chip" id="zoom-in" title="放大" aria-label="放大">＋</button>
+              </div>
+            </div>
+          </div>
+
+          <div class="rail-item" data-flyout="sort">
+            <button class="rail-btn" aria-label="排序" title="排序">
+              <svg viewBox="0 0 24 24"><path d="M3 6h13M3 12h9M3 18h5M17 10v10M14 17l3 3 3-3"/></svg>
+            </button>
+            <div class="flyout-strip">
+              <div class="flyout-inner">
                 <button class="mini-chip active" data-sort="taken">拍摄时间</button>
                 <button class="mini-chip" data-sort="mtime">修改时间</button>
                 <button class="mini-chip" data-sort="name">文件名</button>
@@ -271,6 +284,7 @@
     </section>
 
     <section class="photo-canvas" id="photo-canvas">
+      <button class="cap-btn" id="load-earlier" hidden>加载前面的照片</button>
       <div class="photo-grid" id="photo-grid"></div>
       <p id="canvas-status" class="canvas-status" role="status" hidden></p>
       <div id="canvas-pages" class="canvas-pages" hidden>
@@ -288,7 +302,7 @@
         <div class="album-row" id="lobby-categories"></div>
       </div>
       <div class="lobby-section">
-        <div class="lobby-head"><h2>智能主题</h2><button class="cap-btn" id="smart-create">+ 新建智能主题</button></div>
+        <div class="lobby-head"><h2>智能相册</h2><button class="cap-btn" id="smart-create">+ 新建智能相册</button></div>
         <div class="album-row" id="lobby-smart"></div>
       </div>
       <div class="lobby-section">
@@ -308,17 +322,22 @@
 <!-- Bottom Multi-Select Capsule -->
 <div class="bulk-capsule" id="bulk-capsule">
   <span class="bulk-count" id="bulk-count">已选 0 张</span>
+  <button class="cap-btn" id="bulk-pattern">找同类</button>
+  <button class="cap-btn" id="bulk-collection">智能相册</button>
   <button class="cap-btn" id="bulk-cat">改分类</button>
   <button class="cap-btn danger" id="bulk-private">设为私密</button>
   <button class="cap-btn" id="bulk-safe">设为安全</button>
   <button class="cap-btn" id="bulk-compare">比较相似</button>
-  <button class="cap-btn" id="bulk-all">全选</button>
+  <select class="cap-btn" id="bulk-all" aria-label="选择范围"><option>选择范围</option></select>
   <button class="cap-btn" id="bulk-output">导出</button>
   <button class="cap-btn" id="bulk-transfer" disabled>移到其他图库…</button>
-  <button class="cap-btn" id="bulk-archive">归档</button>
   <button class="cap-btn" id="bulk-trash">移到回收站</button>
-  <button class="cap-btn danger" id="bulk-purge">清除分析记录</button>
-  <button class="cap-btn" id="bulk-exit">退出 (Esc)</button>
+  <button class="cap-btn danger" id="bulk-purge">清除识别结果</button>
+  <details id="bulk-more" hidden>
+    <summary class="cap-btn">更多</summary>
+    <div id="bulk-options"></div>
+  </details>
+  <button class="cap-btn" id="bulk-exit" title="退出选择 (Esc)">退出</button>
 </div>
 
 <!-- Right-Click Context Menu -->
@@ -327,21 +346,34 @@
 <!-- Bottom-Left Anchored Popover: UI Settings -->
 <aside class="anchor-panel" id="settings-panel" inert>
   <div class="panel-head">
-    <h3>界面设置</h3>
+    <h3>设置</h3>
     <button class="rail-btn" data-close-panel><svg viewBox="0 0 24 24"><line x1="18" y1="6" x2="6" y2="18"/><line x1="6" y1="6" x2="18" y2="18"/></svg></button>
   </div>
+  <nav class="settings-links" aria-label="设置分组">
+    <button type="button" data-section="settings-privacy">隐私</button>
+    <button type="button" data-section="settings-storage">图库与存储</button>
+    <button type="button" data-section="settings-jobs">后台任务</button>
+    <button type="button" data-section="settings-models">分析插件</button>
+    <button type="button" data-section="settings-display">外观</button>
+  </nav>
   <div class="panel-body">
+    <h4 class="settings-group" id="settings-privacy">隐私</h4>
     <div class="setting-row">
-      <div class="setting-label"><span>界面主题</span></div>
-      <div class="seg" id="theme-seg">
-        <button class="active" data-theme="graphite">石墨</button>
-        <button data-theme="light">浅色</button>
+      <div class="setting-label"><span>打开相册时的隐私遮挡</span></div>
+      <div class="seg" id="shield-seg">
+        <button data-shield-startup="on">总是打开</button>
+        <button data-shield-startup="remember">记住上次</button>
       </div>
     </div>
     <div class="setting-row">
-      <label class="setting-toggle"><span>后台预处理</span><input type="checkbox" id="background-prep"></label>
-      <p class="setting-note" id="background-status" aria-live="polite"></p>
+      <div class="setting-label"><span>还没识别的图</span></div>
+      <div class="seg" id="unrated-seg">
+        <button data-unrated="visible">默认可见（安全）</button>
+        <button data-unrated="private">默认隐私</button>
+      </div>
+      <p class="setting-note" id="unrated-note"></p>
     </div>
+    <h4 class="settings-group" id="settings-storage">图库与存储</h4>
     <form id="trash-settings" class="setting-row library-form">
       <label class="work-field"><span>项目回收站目录</span><input name="path" required></label>
       <button type="submit" class="cap-btn">保存目录</button>
@@ -350,6 +382,29 @@
       <summary>管理图库</summary>
       <div id="library-management"></div>
     </details>
+    <h4 class="settings-group" id="settings-jobs">后台任务</h4>
+    <div class="setting-row">
+      <label class="setting-toggle"><span>添加文件夹后自动整理</span><input type="checkbox" id="auto-organize"></label>
+      <p class="setting-note" id="organize-status" aria-live="polite"></p>
+      <p class="setting-note">只使用已安装并启用的本地模型。展开「模型」可逐项设置。关闭后暂停自动整理，手动任务不受影响。</p>
+    </div>
+    <div class="setting-row">
+      <label class="setting-toggle"><span>后台预处理</span><input type="checkbox" id="background-prep"></label>
+      <p class="setting-note" id="background-status" aria-live="polite"></p>
+    </div>
+    <h4 class="settings-group" id="settings-models">分析插件</h4>
+    <details class="setting-row library-management" id="models-settings">
+      <summary>选择识别模型</summary>
+      <div id="model-groups"></div>
+    </details>
+    <h4 class="settings-group" id="settings-display">外观</h4>
+    <div class="setting-row">
+      <div class="setting-label"><span>界面主题</span></div>
+      <div class="seg" id="theme-seg">
+        <button class="active" data-theme="graphite">石墨</button>
+        <button data-theme="light">浅色</button>
+      </div>
+    </div>
     <div class="setting-row">
       <div class="setting-label"><span>缩略图尺寸</span><strong id="val-thumb">210 px</strong></div>
       <input type="range" id="range-thumb" min="140" max="340" step="1" value="210">
@@ -419,7 +474,7 @@
 
 <dialog id="smart-dialog">
   <form id="smart-form">
-    <h3>新建智能主题</h3>
+    <h3>新建智能相册</h3>
     <label>名称<input id="smart-name" required maxlength="48" placeholder="例如 周末旅行"></label>
     <label>画面描述<textarea id="smart-query" required maxlength="200" rows="3" placeholder="例如 黄昏的海边和灯塔"></textarea></label>
     <div class="work-actions"><button class="cap-btn" id="smart-cancel" type="button">取消</button><button class="cap-btn primary" type="submit">创建</button></div>
@@ -429,25 +484,37 @@
   <form method="dialog"><h3>改分类</h3><div id="category-choices"></div><button class="cap-btn" value="">取消</button></form>
 </dialog>
 <dialog id="viewer" aria-label="大图查看器">
-  <div class="viewer-controls">
-    <button class="cap-btn" id="viewer-prev" aria-label="上一项">←</button>
-    <button class="cap-btn" id="viewer-next" aria-label="下一项">→</button>
-    <span class="viewer-zoom" id="viewer-zoom" aria-live="polite"></span>
-    <span class="viewer-quality">
-      <span id="viewer-quality" role="status"></span>
-      <button class="cap-btn" id="viewer-retry-original" title="重新加载原图" hidden>重试原图</button>
-    </span>
-    <button class="cap-btn" id="viewer-fit">适应</button>
-    <button class="cap-btn" id="viewer-original-size">100%</button>
-    <button class="cap-btn" id="viewer-live" hidden>播放实况</button>
-    <button class="cap-btn" id="viewer-locate">文件位置</button>
-    <a class="cap-btn" id="viewer-download" download>去掉拍摄信息下载</a>
-    <button class="cap-btn" id="viewer-return" hidden>返回详情</button>
-    <button class="cap-btn" id="viewer-info" aria-label="信息 (I)">ⓘ</button>
-    <button class="cap-btn" id="viewer-close" aria-label="关闭 (Esc)">×</button>
-  </div>
   <div id="viewer-stage">
+    <div class="viewer-controls" role="group" aria-label="看图操作">
+      <button class="cap-btn" id="viewer-prev" aria-label="上一项">←</button>
+      <button class="cap-btn" id="viewer-next" aria-label="下一项">→</button>
+      <span id="viewer-position" class="viewer-zoom"></span>
+      <span class="viewer-divider"></span>
+      <span class="viewer-zoom" id="viewer-zoom" aria-live="polite"></span>
+      <span class="viewer-quality">
+        <span id="viewer-quality" role="status"></span>
+        <button class="cap-btn" id="viewer-retry-original" title="重新加载原图" hidden>重试原图</button>
+      </span>
+      <button class="cap-btn" id="viewer-fit">适应</button>
+      <button class="cap-btn" id="viewer-original-size">100%</button>
+      <button class="cap-btn" id="viewer-hold" aria-pressed="false" title="切换照片时保持放大倍数和取景位置">保持取景</button>
+      <button class="cap-btn" id="viewer-live" hidden>播放实况</button>
+      <span class="viewer-divider"></span>
+      <button class="cap-btn" id="viewer-copy" title="复制完整静态图，去掉拍摄信息" hidden>复制图片</button>
+      <button class="cap-btn" id="viewer-edit" hidden>复制并编辑</button>
+      <button class="cap-btn" id="viewer-more" aria-haspopup="menu" aria-expanded="false" title="更多操作与快捷键 (Shift + F10)">更多 ⋯</button>
+      <button class="cap-btn" id="viewer-return" hidden>返回详情</button>
+      <button class="cap-btn" id="viewer-info" aria-label="信息 (I)">ⓘ</button>
+      <button class="cap-btn" id="viewer-close" aria-label="关闭 (Esc)">×</button>
+    </div>
     <div id="viewer-media"></div>
+    <div id="viewer-sample" hidden>
+      <span id="viewer-sample-title"></span>
+      <button class="cap-btn" id="viewer-positive" title="设为正例，再按一次取消">✓ 正例 <kbd>1</kbd></button>
+      <button class="cap-btn" id="viewer-negative" title="设为负例，再按一次取消">✕ 负例 <kbd>2</kbd></button>
+      <label class="sample-next"><input type="checkbox" id="viewer-sample-next">标完切到下一张</label>
+      <span id="viewer-sample-count" role="status"></span>
+    </div>
     <button class="cap-btn" id="viewer-reveal" hidden>临时查看</button>
   </div>
   <aside id="viewer-sidebar" hidden></aside>

@@ -155,7 +155,8 @@ def worker_connection(path, *, readonly=False, timeout=30, check_same_thread=Tru
     db.row_factory = sqlite3.Row
     db.execute("PRAGMA foreign_keys=ON")
     scope = os.environ.get("IMAGE_LIBRARY_REVIEW_SUB_SCOPE")
-    if str(path) == os.environ.get("IMAGE_LIBRARY_REVIEW_CATALOG"):
+    target_catalog = os.environ.get("IMAGE_LIBRARY_REVIEW_CATALOG")
+    if target_catalog and path == Path(target_catalog).expanduser().resolve():
         from library_registry import resolve_directory
 
         try:

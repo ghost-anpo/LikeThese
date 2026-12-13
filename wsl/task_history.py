@@ -28,7 +28,7 @@ _TASK_HISTORY_FIELDS = (
 _TASK_REPLAY_PARAMETERS = frozenset("""
     album batchId classification depth disputeMode extension force gpuLimit inputQuality itemIds
     includeVideos limit manifestPaths mediaMode modelKey ocrMaxSide ocrSelection orientationMode path performance
-    performanceMode previewLimit previewTotal processedWidth random retry scope sha256 sourceTier videosOnly
+    performanceMode previewLimit previewTotal processedWidth organize random retry scope sha256 sourceTier videosOnly
 """.split())
 
 
@@ -259,11 +259,13 @@ class TaskHistory:
             known = bool(entry.get("countsKnown"))
             entry["failureStage"] = job.get("failureStage") or (entry["stage"] if failure or status == "failed" else None)
             entry["partial"] = (failure > 0 and status == "succeeded") or (success > 0 and status == "failed")
-            entry["reconciled"] = True
-            entry["summary"] = self._summary(status, known, success, failure, skipped)
+            entry["reconciled"] = not job.get("collectorError")
+            entry["summary"] = (self._summary(status, known, success, failure, skipped)
+                                if entry["reconciled"] else "结果收尾失败，请核实已写入的批次")
             entry["eventSummary"] = [
                 *([f"模型加载 {entry['loadSeconds']:.2f} 秒"] if entry.get("loadSeconds") is not None else []),
                 entry["summary"],
+                *([job["triageSummary"]] if job.get("triageSummary") else []),
                 *([f"退出码 {entry['exitCode']}"] if type(entry["exitCode"]) is int else []),
             ]
             self._save_locked()

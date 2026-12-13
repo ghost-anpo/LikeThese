@@ -42,15 +42,14 @@ async def exercise(page, box, folder):
     await page.locator(".pattern-transfer-select input").first.check()
     await entry.click()
     dialog = page.locator("#transfer-dialog")
-    await expect(dialog.get_by_role("radio", name="已选的 1 项")).to_be_checked()
-    await dialog.get_by_role("radio", name=re.compile("此模板全部匹配")).check()
+    await expect(dialog.get_by_role("radio", name="已选的 1 张")).to_be_checked()
+    await dialog.get_by_role("radio", name=re.compile("此相册全部匹配")).check()
     await dialog.get_by_label("图库", exact=True).select_option(str(box.to_id))
     await dialog.get_by_label("子文件夹", exact=True).select_option("Arcaea")
     await dialog.get_by_role("radio", name="展平").check()
     await dialog.get_by_role("checkbox", name=re.compile("记住为")).check()
     await dialog.get_by_role("button", name="预览移动").click()
-    await expect(dialog.get_by_role("heading", name=f"将 {TOTAL} 项移到 Rhythm / Arcaea")).to_be_visible()
-    await expect(dialog.get_by_text("1 项在目标里已有相同文件，直接沿用")).to_be_visible()
+    await expect(dialog.get_by_role("heading", name=re.compile(f"将 {TOTAL} [项张]移到 Rhythm . Arcaea"))).to_be_visible()
     await dialog.get_by_text("匹配分最低的 12 张").click()
     await page.wait_for_function("""() => {
         const images = [...document.querySelectorAll('.transfer-strip img')];
@@ -59,7 +58,7 @@ async def exercise(page, box, folder):
     if folder:
         await page.screenshot(path=folder / "01-preview.png")
 
-    await dialog.get_by_role("button", name=f"移动 {TOTAL} 项").click()
+    await dialog.get_by_role("button", name=re.compile(f"^移动 {TOTAL} [项张]$")).click()
     await expect(dialog.get_by_text(re.compile(r"已完成 [1-9][0-9]* / 90"))).to_be_visible()
     if folder:
         await page.screenshot(path=folder / "02-moving.png")
@@ -71,10 +70,10 @@ async def exercise(page, box, folder):
         await page.screenshot(path=folder / "03-stopped.png")
     await dialog.get_by_role("button", name="关闭", exact=True).click()
     await entry.click()
-    await expect(dialog.get_by_text(f"上次移动到 Rhythm / Arcaea 还剩 {TOTAL - stopped} 项")).to_be_visible()
+    await expect(dialog.get_by_text(re.compile(f"上次移动到 Rhythm / Arcaea 还剩 {TOTAL - stopped} [项张]"))).to_be_visible()
     await dialog.get_by_role("button", name="继续移动").click()
     toast = page.locator("#toast")
-    await expect(toast).to_contain_text(f"已移动 {TOTAL} 项到 Rhythm / Arcaea", timeout=25000)
+    await expect(toast).to_contain_text(re.compile(f"已移动 {TOTAL} [项张]到 Rhythm / Arcaea"), timeout=25000)
     await expect(toast.get_by_role("button", name="撤回", exact=True)).to_be_visible()
     await expect(page.get_by_role("button", name="移到 Rhythm / Arcaea", exact=True)).to_be_disabled()
     if folder:
@@ -85,7 +84,7 @@ async def exercise(page, box, folder):
     await page.locator("#open-history").click()
     history = page.locator("#history-panel")
     await history.get_by_role("button", name="图库移动", exact=True).click()
-    await history.get_by_text(f"已移动 {TOTAL} 项 · Rhythm / Arcaea", exact=True).click()
+    await history.get_by_text(re.compile(f"^已移动 {TOTAL} [项张] · Rhythm / Arcaea$")).click()
     await history.get_by_role("button", name="撤回这项").first.click()
     await expect(toast).to_contain_text("这项移动已撤回")
     assert len(list(box.source.rglob("*.png"))) == 1

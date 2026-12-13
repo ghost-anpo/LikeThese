@@ -9,6 +9,7 @@ import tempfile
 from PIL import Image, ImageOps
 
 import catalog
+import catalog_schema
 import heif_decode
 
 
@@ -77,15 +78,7 @@ def needs_upgrade(value, source_tier=None, processed_width=None):
     )
 
 
-SCHEMA = """
-CREATE TABLE IF NOT EXISTS ai_input_provenance (
-    source_id INTEGER NOT NULL REFERENCES sources(id) ON DELETE CASCADE,
-    sha256 TEXT NOT NULL,
-    tool_id TEXT NOT NULL,
-    result_json TEXT NOT NULL CHECK (json_valid(result_json)),
-    PRIMARY KEY (source_id, sha256, tool_id)
-) WITHOUT ROWID
-"""
+SCHEMA = catalog_schema.PROVENANCE
 
 
 def save_provenance(db, source_id, sha, tool_id, result):

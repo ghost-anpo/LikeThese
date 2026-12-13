@@ -44,7 +44,6 @@ class CatalogToolSpec:
 
 def _specs():
     yield import_module("color_spectrum").tool_spec(ToolSpec)
-    yield import_module("florence_tagger").tool_spec(ToolSpec)
     yield from import_module("apple_metadata_importer").tool_spec(CatalogToolSpec)
 
 

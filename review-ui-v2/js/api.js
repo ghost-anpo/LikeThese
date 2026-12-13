@@ -29,9 +29,9 @@ export async function api(path, { method = 'GET', body, signal } = {}) {
   return result;
 }
 
-export async function apiBytes(path, body) {
+export async function apiBytes(path, body, signal) {
   const response = await fetch(scopedPath(path), {
-    method: 'POST', cache: 'no-store', body: JSON.stringify(body),
+    method: 'POST', cache: 'no-store', body: JSON.stringify(body), signal,
     headers: { 'X-Review-Token': token, 'Content-Type': 'application/json' }
   });
   if (!response.ok) throw Object.assign(new Error('出错了，请重试'), { status: response.status });

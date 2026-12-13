@@ -62,7 +62,7 @@ def index_colors(
     source_root = source_root.expanduser().resolve()
     thumbs = preview_root.expanduser().resolve() / "thumbs"
     counts = {"indexed": 0, "skipped": 0, "failed": 0}
-    errors = (OSError, ValueError, Image.DecompressionBombError, subprocess.SubprocessError)
+    errors = (OSError, ValueError, subprocess.SubprocessError)
 
     def extract(job: tuple[str, list[tuple[Path, str]]]) -> tuple | None:
         sha, candidates = job
@@ -70,6 +70,8 @@ def index_colors(
         if thumb.is_file():
             try:
                 return sha, *extract_dominant_colors(thumb)
+            except Image.DecompressionBombError:
+                return (sha,)
             except errors:
                 pass
         for root, relative_path in candidates:
@@ -86,6 +88,8 @@ def index_colors(
                             return sha, *extract_dominant_colors(decoded)
                 else:
                     return sha, *extract_dominant_colors(path)
+            except Image.DecompressionBombError:
+                return (sha,)
             except errors:
                 continue
         return None
@@ -102,6 +106,10 @@ def index_colors(
             for result in executor.map(extract, jobs):
                 if result is None:
                     counts["failed"] += 1
+                    continue
+                if len(result) == 1:
+                    counts["skipped"] += 1
+                    timing_events.skip_large_image(result[0], counted_by_progress=True)
                     continue
                 sha, primary, palette = result
                 rows.append((source_id, sha, primary, json.dumps(palette), catalog.utc_now()))

@@ -1,22 +1,22 @@
 const preferenceKey = 'image-library-v2-preferences';
 const ranges = { thumb: [140, 340], gap: [2, 20], radius: [0, 18], sidebar: [68, 300], hue: [0, 359], tolerance: [5, 60], minPurity: [0, 90] };
 export const ratings = { safe: '安全', mild: '轻微', all: '全部', private: '私密' };
-export const types = { photo: '照片', screenshot: '截图', artwork: '绘画', video: '视频' };
+export const types = { photo: '照片', screenshot: '截图', artwork: '绘画', video: '视频', 'no-screenshot': '排除截图' };
 
-const defaults = { theme: 'graphite', fit: 'smart', thumb: 210, gap: 8, radius: 10, sidebar: 212, shield: true, justified: false, overlay: 'off', viewerDetails: true, customContext: true, rating: 'safe' };
+const defaults = { theme: 'graphite', fit: 'smart', thumb: 210, gap: 8, radius: 10, sidebar: 212, shield: true, shieldStartup: 'on', justified: false, overlay: 'off', viewerDetails: true, customContext: true, rating: 'safe' };
 const filters = { q: '', mode: 'keyword', type: '', ocr: '', app: '', camera: '', place: '', gps: '', month: '', note: '', color: '' };
 const routeDefaults = {
   view: 'gallery', spectrumMode: 'rainbow', hue: 35, tolerance: 20, minPurity: 0,
   spectrumType: 'all', spectrumSort: 'hue', task: '', browse: 'grid', sort: 'taken', order: 'desc', page: 1, ...filters,
-  album: '', placeAlbum: '', media: '', collection: '', person: '', event: '', pattern: '', patternThreshold: '', title: '', period: '', focus: ''
+  album: '', placeAlbum: '', media: '', collection: '', corrections: '', person: '', event: '', patternAlbum: '', patternView: '', pattern: '', withinPattern: '', excludePattern: '', patternMode: '', patternThreshold: '', title: '', period: '', focus: ''
 };
 const choices = {
-  view: ['gallery', 'albums', 'people', 'review', 'spectrum', 'patterns', 'insights', 'output', 'tasks', 'archive', 'trash'],
-  spectrumMode: ['hue', 'achromatic', 'rainbow'], spectrumType: ['all', 'photo', 'artwork', 'no-screenshot'],
+  view: ['gallery', 'albums', 'people', 'review', 'spectrum', 'patterns', 'insights', 'output', 'tasks', 'trash'],
+  patternView: ['', 'bands', 'review', 'top'], spectrumMode: ['hue', 'achromatic', 'rainbow'], spectrumType: ['all', 'photo', 'artwork', 'no-screenshot'],
   spectrumSort: ['match', 'purity', 'hue'], task: ['', 'color-spectrum', 'scan'],
-  browse: ['grid', 'timeline', 'list', 'overview'], sort: ['taken', 'mtime', 'name', 'aesthetic', 'size'],
+  browse: ['grid', 'timeline', 'list'], sort: ['taken', 'mtime', 'name', 'aesthetic', 'size'],
   order: ['desc', 'asc'], mode: ['keyword', 'semantic'], type: ['', ...Object.keys(types)],
-  overlay: ['off', 'compact', 'detailed'], rating: Object.keys(ratings), theme: ['graphite', 'light'], fit: ['smart', 'cover', 'contain']
+  overlay: ['off', 'compact', 'detailed'], shieldStartup: ['on', 'remember'], rating: Object.keys(ratings), theme: ['graphite', 'light'], fit: ['smart', 'cover', 'contain']
 };
 
 function normalize(key, value, fallback) {
@@ -38,16 +38,33 @@ function readPreferences() {
 }
 
 export const prefs = readPreferences();
+// The privacy shield is on whenever the album opens, unless the user chose to keep the last state.
+if (prefs.shieldStartup === 'on') prefs.shield = true;
 export const changes = new EventTarget();
 export let route;
 
 function readRoute() {
   const params = new URLSearchParams(location.search);
   const values = { ...routeDefaults, rating: prefs.rating };
+  if (params.has('locationKey')) {
+    const saved = history.state?.locationFilter;
+    if (saved?.key !== params.get('locationKey')) return { ...values, view: 'albums' };
+    for (const [name, value] of Object.entries(saved.fields)) params.set(name, value);
+  }
   const legacy = { sfw: 'safe', nsfw: 'private', all: 'all' };
   if (!params.has('rating') && legacy[params.get('space')]) params.set('rating', legacy[params.get('space')]);
-  return Object.fromEntries(Object.entries(values).map(([key, value]) =>
-    [key, normalize(key, params.get(key), value)]));
+  return scopedRoute(Object.fromEntries(Object.entries(values).map(([key, value]) =>
+    [key, normalize(key, params.get(key), value)])));
+}
+
+// History location may pin a photo outside the first page, only in the unfiltered gallery.
+function scopedRoute(next) {
+  if (next.focus && (next.view !== 'gallery' || next.page !== 1 ||
+      [...Object.keys(filters), 'album', 'placeAlbum', 'collection', 'person', 'event', 'period',
+        'pattern', 'withinPattern', 'excludePattern', 'media'].some(key => key !== 'mode' && next[key]))) {
+    next.focus = '';
+  }
+  return next;
 }
 
 function emit(type, detail) {
@@ -57,12 +74,33 @@ function emit(type, detail) {
 export function setPreference(key, value) {
   prefs[key] = normalize(key, value, defaults[key]);
   localStorage.setItem(preferenceKey, JSON.stringify(prefs));
+  if (key === 'shield') syncLocationURL();
   emit('preferences', key);
 }
 
-function routeURL() {
+// Keep shielded place names out of the address bar, including the album title.
+// The history entry survives refresh. A link without its state opens the lobby.
+function locationFilter() {
+  if (!prefs.shield || !(route.place || route.placeAlbum || route.event)) return null;
+  const fields = { place: route.place, placeAlbum: route.placeAlbum };
+  if (route.placeAlbum || route.event) fields.title = route.title;
+  return { key: crypto.randomUUID(), fields };
+}
+
+function syncLocationURL() {
+  const state = history.state || {};
+  if (!state.locationFilter && !route.place && !route.placeAlbum && !route.event) return;
+  const filter = locationFilter();
+  const target = new URL(routeURL(filter), location.href);
+  if (state.photo) target.searchParams.set('photo', state.photo);
+  history.replaceState({ ...state, locationFilter: filter }, '', target);
+}
+
+function routeURL(filter = history.state?.locationFilter) {
   const params = new URLSearchParams();
+  if (filter) params.set('locationKey', filter.key);
   for (const [key, value] of Object.entries(route)) {
+    if (filter && Object.hasOwn(filter.fields, key)) continue;
     if (value !== routeDefaults[key]) params.set(key, value);
   }
   const current = new URLSearchParams(location.search);
@@ -72,13 +110,45 @@ function routeURL() {
   return '/?' + params;
 }
 
-export function rememberPosition(scroll, batches) {
-  history.replaceState({ ...history.state, scroll, batches }, '');
+// Album and review mode identify the page beneath a linked photo. Keep its DOM mounted.
+export function rememberPattern(id, view) {
+  if (route.view !== 'patterns') return;
+  route.patternAlbum = String(id);
+  route.patternView = view;
+  const target = new URL(routeURL(), location.href);
+  if (history.state?.photo) target.searchParams.set('photo', history.state.photo);
+  history.replaceState(history.state, '', target);
 }
 
-export function navigate(values, { replace = false, clean = false, fromLobby = false } = {}) {
-  route = { ...(clean ? { ...routeDefaults, rating: route.rating } : route), ...values };
-  history[replace ? 'replaceState' : 'pushState']({ scroll: 0, batches: 1, fromLobby: fromLobby || (replace && Boolean(history.state?.fromLobby)) }, '', routeURL());
+// Session only. A different library, rating, filter or layout gets its own anchor.
+const albumPositions = new Map();
+function albumKey() {
+  if (route.view !== 'gallery' || route.browse !== 'grid' || route.focus ||
+      !(route.collection || route.album || route.placeAlbum || route.event || route.media || route.person)) return;
+  const query = new URLSearchParams(location.search);
+  return JSON.stringify([query.get('library'), query.get('sub'), galleryParams(), prefs.justified, prefs.fit]);
+}
+
+export function rememberPosition(scroll, batches, start = 0, gridAnchor = null) {
+  const position = { scroll, batches, start, gridAnchor };
+  const key = albumKey();
+  if (key) {
+    albumPositions.delete(key);
+    albumPositions.set(key, position);
+    if (albumPositions.size > 80) albumPositions.delete(albumPositions.keys().next().value);
+  }
+  history.replaceState({ ...history.state, ...position }, '');
+}
+
+export function navigate(values, { replace = false, clean = false, fromLobby = false, combination = null, outputKey = null } = {}) {
+  wallKey = undefined;
+  route = scopedRoute({ ...(clean ? { ...routeDefaults, rating: route.rating } : route), ...values });
+  const filter = locationFilter();
+  const position = fromLobby && albumPositions.get(albumKey());
+  history[replace ? 'replaceState' : 'pushState']({
+    scroll: 0, batches: 1, ...position, combination, outputKey, locationFilter: filter,
+    fromLobby: fromLobby || (replace && Boolean(history.state?.fromLobby))
+  }, '', routeURL(filter));
   emit('route', history.state);
 }
 
@@ -89,27 +159,75 @@ export function cycleOverlay() {
   setPreference('overlay', modes[(modes.indexOf(prefs.overlay) + 1) % modes.length]);
 }
 
+export function hasFilters() {
+  return Object.keys(filters).some(key => key !== 'mode' && route[key]);
+}
+
 export function resetFilters() {
   navigate({ ...filters, page: 1 }, { replace: true });
 }
 
+// A viewer entry shares its underlying page with the immediately preceding entry.
+let wallKey;
+const supportsPhoto = () => ['gallery', 'spectrum', 'patterns', 'insights'].includes(route.view);
+export function linkPhoto(sha) {
+  if (!supportsPhoto() || history.state?.photo === sha) return;
+  const target = new URL(location.href);
+  target.searchParams.set('photo', sha);
+  if (!history.state?.photo) {
+    wallKey = crypto.randomUUID();
+    history.replaceState({ ...history.state, wallKey }, '');
+    history.pushState({ ...history.state, photo: sha }, '', target);
+  } else {
+    history.replaceState({ ...history.state, photo: sha }, '', target);
+  }
+}
+
 export function initState() {
   route = readRoute();
-  history.replaceState(history.state ?? { scroll: 0, batches: 1 }, '', routeURL());
+  history.scrollRestoration = 'manual';
+  const sha = new URLSearchParams(location.search).get('photo');
+  const position = history.state ?? { scroll: 0, batches: 1 };
+  wallKey = position.wallKey;
+  if (supportsPhoto() && /^[a-f0-9]{64}$/.test(sha) && position.photo === sha) {
+    history.replaceState(position, '', routeURL() + '&photo=' + sha);
+  } else {
+    history.replaceState({ ...position, photo: null }, '', routeURL());
+    if (/^[a-f0-9]{64}$/.test(sha)) linkPhoto(sha);
+  }
+  syncLocationURL();
   addEventListener('popstate', () => {
+    if (wallKey && history.state?.wallKey === wallKey) {
+      emit('photo', history.state.photo);
+      return;
+    }
+    wallKey = history.state?.wallKey;
     route = readRoute();
+    syncLocationURL();
     emit('route', history.state ?? {});
   });
 }
 
-export function galleryParams() {
-  const { album, collection, person, event, period, type, month, sort, order } = route;
+export function patternParams({ pattern, withinPattern, excludePattern, patternMode, patternThreshold, type, media }) {
   return {
-    rating: route.rating, classification: 'all', albumCategory: album, collectionId: collection,
-    personId: person, eventId: event, patternId: route.pattern, patternThreshold: route.patternThreshold, withinDate: period, sortRanked: 1, search: route.q, searchMode: route.mode,
-    contentType: type === 'video' ? '' : type, mediaKind: route.media || (type === 'video' ? 'video' : type ? 'image' : ''),
-    ocrPrivacyOnly: route.ocr, sourceApp: route.app, camera: route.camera, location: route.place, albumLocation: route.placeAlbum,
-    hasGps: route.gps, hasNote: route.note, color: route.color, dateYear: month.slice(0, 4), dateMonth: month.slice(5),
+    patternId: pattern, withinPatternId: withinPattern, excludePatternId: excludePattern, patternMode, patternThreshold,
+    contentType: type === 'video' || type === 'no-screenshot' ? '' : type,
+    omitScreenshots: type === 'no-screenshot' ? 1 : '',
+    mediaKind: media || (type === 'video' ? 'video' : type ? 'image' : '')
+  };
+}
+
+export function collectionParams(collection) {
+  return galleryParams({ ...routeDefaults, rating: route.rating, collection });
+}
+
+export function galleryParams(routeState = route) {
+  const { album, collection, person, event, period, month, sort, order } = routeState;
+  return {
+    rating: routeState.rating, classification: 'all', albumCategory: album, collectionId: collection, corrections: routeState.corrections,
+    personId: person, eventId: event, ...patternParams(routeState), withinDate: period, sortRanked: 1, search: routeState.q, searchMode: routeState.mode,
+    ocrPrivacyOnly: routeState.ocr, sourceApp: routeState.app, camera: routeState.camera, location: routeState.place, albumLocation: routeState.placeAlbum,
+    hasGps: routeState.gps, hasNote: routeState.note, color: routeState.color, dateYear: month.slice(0, 4), dateMonth: month.slice(5),
     sort: sort === 'name' ? 'path-' + order : sort + '_' + order
   };
 }

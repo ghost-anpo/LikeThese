@@ -62,10 +62,6 @@
           <svg viewBox="0 0 24 24" width="18" height="18" fill="none" stroke="currentColor" stroke-width="1.6" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><circle cx="12" cy="12" r="9"/><path d="M10 8l6 4-6 4z"/></svg>
           <span>任务</span>
         </button>
-        <button class="nav-button" data-view="archive" type="button">
-          <svg viewBox="0 0 24 24" width="18" height="18" fill="none" stroke="currentColor" stroke-width="1.6" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M4 8h16v12H4zM3 4h18v4H3zM10 12h4"/></svg>
-          <span>归档</span>
-        </button>
       </nav>
     </details>
 
@@ -857,13 +853,7 @@
           <label class="text-field"><span>目标位置（图片源之外）</span>
             <input id="output-target" type="text" placeholder="例如 E:\Exports 或 /mnt/e/Exports">
           </label>
-          <label class="text-field"><span>内容位置</span>
-            <select id="output-scope">
-              <option value="all">活动 + 已归档</option>
-              <option value="active">仅活动</option>
-              <option value="archived">仅已归档</option>
-            </select>
-          </label>
+          <input id="output-scope" type="hidden" value="all">
           <div class="output-actions">
             <button id="output-plan" class="quiet" type="button">生成计划</button>
             <button id="output-execute" class="primary" type="button" disabled>执行复制</button>
@@ -874,69 +864,6 @@
         <div id="output-result" class="output-result" hidden></div>
       </section>
 
-      <section id="archive-view" class="view" hidden>
-        <header class="view-head">
-          <div><h2 class="view-title">分类归档相册</h2><p id="archive-summary" class="view-sub">正在读取…</p></div>
-          <div class="view-head-actions"><button id="archive-refresh" class="quiet" type="button">刷新归档</button></div>
-        </header>
-        <p class="view-hint muted">归档代表“主导分类已完成”，不是废弃：归档内容仍保留全部模型标签，可以在这里按类型浏览、按标签搜索、打开详情继续核对或修改人工标准。文件只在执行归档后移动（逐文件 SHA-256 校验），单张可随时撤销。</p>
-        <div class="archive-categories" id="archive-categories" aria-label="归档类型"></div>
-        <div class="archive-filters" aria-label="归档搜索">
-          <input id="archive-items-search" type="search" placeholder="搜索归档内容：路径、摘要、模型或标签">
-          <input id="archive-items-tag" type="search" list="archive-tag-options" placeholder="精确证据标签，例如 ocr:privacy:bank_card">
-          <datalist id="archive-tag-options"></datalist>
-          <select id="archive-items-sensitivity" aria-label="敏感性">
-            <option value="">全部敏感性</option>
-            <option value="normal">normal</option>
-            <option value="personal_private">personal_private</option>
-            <option value="adult">adult</option>
-            <option value="conversation">conversation</option>
-            <option value="financial">financial</option>
-            <option value="identity_document">identity_document</option>
-            <option value="unknown">unknown</option>
-          </select>
-          <label class="bulk-select"><input id="archive-items-conflict" type="checkbox">仅敏感冲突</label>
-          <select id="archive-items-privacy" aria-label="人工隐私标记">
-            <option value="">全部隐私标记</option>
-            <option value="private_self">本人隐私</option>
-            <option value="nsfw">常规私密</option>
-            <option value="normal">已确认常规</option>
-            <option value="unset">自动判断</option>
-          </select>
-          <button id="archive-items-clear" class="quiet" type="button">清除搜索</button>
-          <span id="archive-items-status" class="muted"></span>
-        </div>
-        <div id="archive-items" class="archive-grid"></div>
-        <div class="gallery-pager">
-          <button id="archive-previous" class="quiet" type="button">上一页</button>
-          <button id="archive-next" class="quiet" type="button">下一页</button>
-        </div>
-        <details class="archive-operations" id="archive-operations">
-          <summary>批次记录与待执行草稿（次要信息：仅用于执行、剔除与撤销操作）</summary>
-          <div class="archive-layout">
-            <aside class="archive-batches" id="archive-batches"></aside>
-            <section class="archive-detail">
-              <div class="inline-empty" id="archive-empty">展开左侧批次可以剔除、执行或撤销；日常浏览和搜索请直接使用上方的分类相册。</div>
-              <div id="archive-detail-body" hidden>
-                <div class="archive-detail-head">
-                  <div class="archive-detail-title">
-                    <code id="archive-detail-name"></code>
-                    <p id="archive-detail-meta" class="muted"></p>
-                  </div>
-                  <div class="archive-actions">
-                    <button id="archive-exclude" class="quiet" type="button" disabled>剔除所选</button>
-                    <button id="archive-execute" class="primary" type="button">执行归档</button>
-                    <button id="archive-restore-selected" class="quiet" type="button" disabled>撤销所选归档</button>
-                    <button id="archive-restore-all" class="quiet" type="button" hidden>撤销整批归档</button>
-                    <button id="archive-delete" class="quiet danger" type="button">删除草稿</button>
-                  </div>
-                </div>
-                <div id="archive-batch-items" class="archive-items"></div>
-              </div>
-            </section>
-          </div>
-        </details>
-      </section>
 
       <section id="insights-view" class="view" hidden>
         <header class="view-head">
@@ -1142,13 +1069,7 @@
                 <option value="all">图片和视频</option>
               </select>
             </label>
-            <label class="text-field task-option" data-task-option="scope"><span>归档范围</span>
-              <select id="task-scope">
-                <option value="active">仅未归档（默认）</option>
-                <option value="archived">仅已归档</option>
-                <option value="all">未归档 + 已归档</option>
-              </select>
-            </label>
+            <input id="task-scope" type="hidden" value="active">
             <label class="text-field task-option" data-task-option="scope"><span>分类范围</span>
               <select id="task-classification">
                 <option value="uncategorized">未分类（默认）</option>
@@ -1236,19 +1157,6 @@
       </ul>
     </details>
   </div>
-</div>
-<div id="archive-dialog" class="archive-dialog" hidden role="dialog" aria-modal="true" aria-label="新建归档批次">
-  <form class="archive-dialog-card" id="archive-dialog-form">
-    <div class="form-heading"><div><p class="section-label">NEW BATCH</p><h2>新建归档批次</h2></div></div>
-    <label class="text-field"><span>归档类型（决定默认目录与台账标签）</span><select id="archive-dialog-category"></select></label>
-    <label class="text-field"><span>批次名称</span><input id="archive-dialog-name" maxlength="64" required></label>
-    <label class="text-field"><span>归档目录</span><input id="archive-dialog-root" maxlength="400"></label>
-    <p id="archive-dialog-count" class="muted"></p>
-    <div class="form-actions">
-      <button class="primary" type="submit">创建草稿</button>
-      <button id="archive-dialog-cancel" class="quiet" type="button">取消</button>
-    </div>
-  </form>
 </div>
 <div id="lightbox" class="lightbox" hidden role="dialog" aria-modal="true" aria-label="沉浸大图预览">
   <div class="lightbox-top">

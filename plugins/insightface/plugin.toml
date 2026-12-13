@@ -1,0 +1,59 @@
+id = "insightface"
+name = "InsightFace"
+version = "1"
+description = "检测人脸并归到人物相册"
+capability = "faces"
+recommended = true
+
+[model]
+repo = "insightface/buffalo_l"
+revision = "buffalo_l-scrfd-arcface-v1"
+license = "仅限非商业研究"
+license_url = "https://github.com/deepinsight/insightface/tree/master/model_zoo"
+gated = false
+download_mb = 0
+vram_mb = 0
+
+[runtime]
+venv = "face-cluster"
+gpu = true
+
+[install]
+python = ">=3.12"
+requirements.linux = [
+    "insightface==2.1",
+    "onnxruntime-gpu[cuda,cudnn]==1.26.0",
+    "opencv-python==5.1.0.95",
+    "numpy==2.5.5",
+    "pillow==13.0.0",
+    "pillow-heif==1.9.0",
+    "huggingface-hub==1.26.0",
+]
+requirements.macos = [
+    "insightface==2.1",
+    "onnxruntime==1.26.0",
+    "opencv-python==5.1.0.95",
+    "numpy==2.5.5",
+    "pillow==13.0.0",
+    "pillow-heif==1.9.0",
+    "huggingface-hub==1.26.0",
+]
+
+[[install.models]]
+repo = "lithiumice/insightface"
+revision = "1141cd22e2bff0d4036d10ba4151903605a8902d"
+files = [
+    "models/buffalo_l/det_10g.onnx",
+    "models/buffalo_l/w600k_r50.onnx",
+    "models/buffalo_l/genderage.onnx",
+    "models/buffalo_l/1k3d68.onnx",
+    "models/buffalo_l/2d106det.onnx",
+]
+local_dir = "models/insightface"
+
+[tasks]
+ids = ["face-scan"]
+
+[results]
+analysis_kind = "face_detection"
+model_id = "insightface/buffalo_l"

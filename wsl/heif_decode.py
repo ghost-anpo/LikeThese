@@ -17,6 +17,9 @@ import subprocess
 import sys
 import tempfile
 from pathlib import Path
+from rendered_pixels import visible_pixels
+
+from platform_compat import fast_temp_dir
 
 
 AUXL = b"auxl"
@@ -88,36 +91,37 @@ def _run(command: list[str], timeout: int = 180) -> bool:
     return result.returncode == 0
 
 
-def _ram_root() -> Path:
-    candidate = Path("/dev/shm")
-    return candidate if candidate.is_dir() else Path(tempfile.gettempdir())
+def decode_with_pillow_heif(source: Path, target: Path, quality: int = 95, thumbnail_size: int = 0) -> bool:
+    """Try the libheif bundled with pillow-heif (handles Apple 10-bit/48MP HEIC)."""
+    from PIL import Image
 
-
-def _decode_with_pillow_heif(source: Path, target: Path, quality: int = 95, thumbnail_size: int = 0) -> bool:
-    """Fallback to modern libheif bundled in pillow-heif (handles Apple 10-bit/48MP HEIC)."""
     try:
         import pillow_heif
-        from PIL import Image, ImageOps
         pillow_heif.register_heif_opener()
         with Image.open(source) as img:
-            img = ImageOps.exif_transpose(img).convert("RGB")
+            img = visible_pixels(img)
             if thumbnail_size and thumbnail_size > 0:
                 img.thumbnail((thumbnail_size, thumbnail_size))
             img.save(target, format="JPEG", quality=quality)
         return target.is_file()
-    except Exception:
-        pass
+    except Image.DecompressionBombError:
+        raise
+    except (ImportError, OSError, ValueError, RuntimeError, SyntaxError):
+        return False
+
+
+def _decode_with_venv(source: Path, target: Path, quality: int, thumbnail_size: int) -> bool:
     venv_py = Path.home() / ".local/share/image-library/venvs/face-cluster/bin/python"
     if venv_py.is_file():
         script = (
-            "import sys, pillow_heif; from PIL import Image, ImageOps; "
+            "import sys, pillow_heif; from PIL import Image; sys.path.insert(0, sys.argv[5]); from rendered_pixels import visible_pixels; "
             "pillow_heif.register_heif_opener(); "
-            "im = ImageOps.exif_transpose(Image.open(sys.argv[1])).convert('RGB'); "
+            "im = visible_pixels(Image.open(sys.argv[1])); "
             "sz = int(sys.argv[4]); "
             "im.thumbnail((sz, sz)) if sz > 0 else None; "
             "im.save(sys.argv[2], format='JPEG', quality=int(sys.argv[3]))"
         )
-        if _run([str(venv_py), "-c", script, str(source), str(target), str(quality), str(thumbnail_size)]) and target.is_file():
+        if _run([str(venv_py), "-c", script, str(source), str(target), str(quality), str(thumbnail_size), str(Path(__file__).resolve().parent)]) and target.is_file():
             return True
     return False
 
@@ -125,6 +129,8 @@ def _decode_with_pillow_heif(source: Path, target: Path, quality: int = 95, thum
 def decode_heif(source: Path, target: Path, quality: int = 95, thumbnail_size: int = 0) -> bool:
     """Decode a HEIC/HEIF into a JPEG, tolerating broken auxiliary references."""
     target.parent.mkdir(parents=True, exist_ok=True)
+    if decode_with_pillow_heif(source, target, quality, thumbnail_size):
+        return True
     if shutil.which("heif-convert"):
         if _run(["heif-convert", "--quiet", "--quality", str(quality), str(source), str(target)]) and target.is_file():
             return True
@@ -133,12 +139,12 @@ def decode_heif(source: Path, target: Path, quality: int = 95, thumbnail_size: i
         except OSError:
             patched, changed = b"", 0
         if changed:
-            with tempfile.TemporaryDirectory(prefix="image-library-heif-", dir=_ram_root()) as directory:
+            with tempfile.TemporaryDirectory(prefix="image-library-heif-", dir=fast_temp_dir()) as directory:
                 patched_path = Path(directory) / "patched.heic"
                 patched_path.write_bytes(patched)
                 if _run(["heif-convert", "--quiet", "--quality", str(quality), str(patched_path), str(target)]) and target.is_file():
                     return True
-    if _decode_with_pillow_heif(source, target, quality=quality, thumbnail_size=thumbnail_size):
+    if _decode_with_venv(source, target, quality, thumbnail_size):
         return True
     if thumbnail_size and shutil.which("heif-thumbnailer"):
         if _run(["heif-thumbnailer", "-s", str(thumbnail_size), str(source), str(target)]) and target.is_file():

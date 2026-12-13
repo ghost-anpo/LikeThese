@@ -22,6 +22,10 @@ from datetime import datetime, timezone
 from pathlib import Path
 from typing import Any
 
+from platform_compat import fast_temp_dir
+
+from PIL import Image
+
 try:
     import catalog, timing_events
 except ImportError:  # pragma: no cover
@@ -154,9 +158,8 @@ def decode_target(path: Path, temporary_root: Path) -> Path:
 def difference_hash(path: Path) -> int:
     from PIL import Image
 
-    ram_root = Path("/dev/shm")
     temporary = tempfile.TemporaryDirectory(
-        prefix="image-library-phash-", dir=ram_root if ram_root.is_dir() else None
+        prefix="image-library-phash-", dir=fast_temp_dir()
     )
     try:
         target = decode_target(path, Path(temporary.name))
@@ -253,6 +256,7 @@ def command_analyze(arguments: argparse.Namespace) -> int:
         print(f"Perceptual hash: {len(candidates)} item(s); {ALGORITHM}; workers={workers}; source is read-only")
         succeeded = failed = 0
 
+        skipped = 0
         jobs: list[tuple[str, Path | None, str | None]] = []
         for row in candidates:
             sha256 = str(row["sha256"])
@@ -272,6 +276,8 @@ def command_analyze(arguments: argparse.Namespace) -> int:
                 return sha256, None, pre_error or "missing path"
             try:
                 return sha256, difference_hash(path), None
+            except Image.DecompressionBombError:
+                return sha256, None, timing_events.IMAGE_TOO_LARGE
             except Exception as error:
                 return sha256, None, f"{type(error).__name__}:{str(error)[:900]}"
 
@@ -282,13 +288,16 @@ def command_analyze(arguments: argparse.Namespace) -> int:
                 if err is None and value is not None:
                     save_hash(connection, source_id, sha256, value, commit=False)
                     succeeded += 1
+                elif err == timing_events.IMAGE_TOO_LARGE:
+                    skipped += 1
+                    timing_events.skip_large_image(sha256, counted_by_progress=True)
                 else:
                     failed += 1
                     print(f"[{index}/{total}] {sha256[:12]} ERROR {err}", file=sys.stderr)
                     timing_events.emit(type="sample", sha256=sha256, status="failed", errorCode="fingerprint_read_failed")
                 if index % commit_every == 0 or index == total:
                     connection.commit()
-                    timing_events.progress(index, total=total, written=succeeded, skipped=0, failed=failed)
+                    timing_events.progress(index, total=total, written=succeeded, skipped=skipped, failed=failed)
         if not total:
             timing_events.progress(0, total=0, written=0, skipped=0, failed=0)
         print(f"Perceptual hash complete: succeeded={succeeded}; failed={failed}")

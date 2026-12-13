@@ -2,9 +2,12 @@
 
 from contextlib import closing
 import json
+import sqlite3
 from pathlib import Path
 
+import catalog_schema
 import hq_cache
+import overview_tiles
 import ocr_semantic_index
 import semantic_index
 from library_registry import overlaps
@@ -82,6 +85,15 @@ def _cache_paths(db, source_id, where, shas, preview, hq_root):
     root = Path(db.execute("SELECT linux_root FROM sources WHERE id=?", (source_id,)).fetchone()[0])
     sidecars = Path(str(root) + ".ocr")
     paths = []
+    # Invalidate sheets for this library even if a second library shares the pixels.
+    ids = [row[0] for row in db.execute(
+        f"SELECT id FROM assets WHERE source_id=? AND sha256 IN ({where})", (source_id, *shas))]
+    for shape in overview_tiles.SHEETS:
+        for sheet in {i // overview_tiles.per_sheet(shape, "s") for i in ids}:
+            for space in ("all", "safe", "mild", "private"):
+                path = overview_tiles.sheet_path(Path("overview"), source_id, space, shape, "s", sheet)
+                paths.extend([(preview, path, None), (preview, path.with_suffix(".sig"), None)])
+    unshared = []
     for sha, relative in db.execute(f"""
         SELECT sha256, json_extract(result_json,'$.ocrSidecar.relativePath')
         FROM specialized_analysis WHERE source_id=? AND sha256 IN ({where})
@@ -95,12 +107,13 @@ def _cache_paths(db, source_id, where, shas, preview, hq_root):
             UNION ALL SELECT 1 FROM archive_items WHERE source_id<>? AND sha256=?
         """, (source_id, sha, source_id, sha)).fetchone():
             continue
+        unshared.append(sha)
         if not db.execute("SELECT 1 FROM pattern_template_samples WHERE sha256=? LIMIT 1", (sha,)).fetchone():
             paths.append((preview, f"thumbs/{sha}.jpg", None))
         paths.append((preview, f"full-resolution-v2/{sha}.jpg", None))
         hq_path = hq_cache.hq_cache_path(sha, hq_root)
         paths.append((Path(hq_root), hq_path.relative_to(hq_root), None))
-    return paths
+    return paths, unshared
 
 
 def recover_ocr(store, index_path):
@@ -129,10 +142,10 @@ def recover_ocr(store, index_path):
             """, [(str(index_path), source_id, sha) for source_id, sha in rows])
 
 
-def purge(store, source_id, shas, *, index_path, preview, hq_root, clean_cache=False):
+def purge(store, source_id, shas, *, index_path, preview, hq_root, clean_cache=False, tile_store=None, face_root=None):
     where = ",".join("?" for _ in shas)
     index_path = Path(index_path).expanduser().resolve()
-    caches = []
+    caches, unshared = [], []
     with closing(store.connect()) as db:
         has_index = index_path.is_file()
         if has_index:
@@ -140,16 +153,16 @@ def purge(store, source_id, shas, *, index_path, preview, hq_root, clean_cache=F
         with db:
             db.execute("BEGIN IMMEDIATE")
             if clean_cache:
-                caches = _cache_paths(db, source_id, where, shas, preview, hq_root)
+                caches, unshared = _cache_paths(db, source_id, where, shas, preview, hq_root)
+                if face_root is not None:
+                    for sha in unshared:
+                        for crop in (face_root / sha[:2]).glob(f"{sha}_*.jpg"):
+                            if crop.stem[len(sha)+1:].isdigit():
+                                caches.append((face_root, crop.relative_to(face_root), None))
             source_roots = [Path(row[0]).resolve() for row in db.execute("SELECT linux_root FROM sources")]
             _delete_rows(db, source_id, where, shas)
             if has_index:
-                db.execute("""
-                    CREATE TABLE IF NOT EXISTS asset_purge_ocr_pending (
-                        index_path TEXT NOT NULL, source_id INTEGER NOT NULL, sha256 TEXT NOT NULL,
-                        PRIMARY KEY(index_path, source_id, sha256)
-                    ) WITHOUT ROWID
-                """)
+                db.execute(catalog_schema.PURGE)
                 db.executemany("INSERT OR IGNORE INTO asset_purge_ocr_pending VALUES (?,?,?)",
                                [(str(index_path), source_id, sha) for sha in shas])
                 _purge_ocr(db, source_id, shas)
@@ -165,6 +178,11 @@ def purge(store, source_id, shas, *, index_path, preview, hq_root, clean_cache=F
                     module._VECTOR_MATRIX_CACHE.pop(key, None)
     errors = []
     removed = 0
+    if unshared and tile_store is not None:
+        try:
+            tile_store.forget(unshared)
+        except (OSError, sqlite3.Error) as error:
+            errors.append({"path": tile_store.path.name, "error": str(error)})
     for root, relative, sha in dict.fromkeys(caches):
         try:
             path = checked_path(root, relative)

@@ -19,12 +19,15 @@ from datetime import datetime, timezone
 from pathlib import Path
 from typing import Any
 
+from platform_compat import fast_temp_dir, onnx_providers
+
 import numpy as np
 from PIL import Image, ImageOps
 
 import catalog
 from batch_prefetch import prefetch_batches
 from library_scope import worker_connection
+from worker_handoff import ResultBatches
 import heif_decode
 import timing_events
 
@@ -95,8 +98,8 @@ class WdTagger:
 
         if hasattr(ort, "preload_dlls"):
             ort.preload_dlls(directory="")
-        available = ort.get_available_providers()
-        providers = [name for name in ("CUDAExecutionProvider", "CPUExecutionProvider") if name in available]
+        # CoreML compilation of these graphs can exhaust unified memory on 16 GB Macs.
+        providers = onnx_providers(ort, coreml=False)
         if not providers:
             raise RuntimeError("ONNX Runtime has no usable execution provider")
         options = ort.SessionOptions()
@@ -129,13 +132,14 @@ class WdTagger:
             with Image.open(path) as source:
                 source.load()
                 return ImageOps.exif_transpose(source).convert("RGBA")
+        except Image.DecompressionBombError:
+            raise
         except Exception as pillow_error:
             if path.suffix.casefold() in {".heic", ".heif"}:
-                ram_root = Path("/dev/shm")
                 try:
                     with tempfile.TemporaryDirectory(
                         prefix="image-library-heif-",
-                        dir=ram_root if ram_root.is_dir() else None,
+                        dir=fast_temp_dir(),
                     ) as directory:
                         decoded_path = Path(directory) / "frame.png"
                         if heif_decode.decode_heif(path, decoded_path):
@@ -278,7 +282,7 @@ def select_candidates(
     if not arguments.force:
         conditions.append(
             "NOT EXISTS (SELECT 1 FROM specialized_analysis sa WHERE sa.source_id = a.source_id "
-            "AND sa.sha256 = a.sha256 AND sa.model_id = ? AND sa.model_revision = ? "
+            "AND sa.sha256 = a.sha256 AND sa.analysis_kind = 'wd_tagger' AND sa.model_id = ? AND sa.model_revision = ? "
             "AND sa.preprocessing_version = ? AND sa.status = 'succeeded')"
         )
         parameters.extend([MODEL_ID, MODEL_REVISION, PREPROCESSING_VERSION])
@@ -318,7 +322,7 @@ def save_result(
           thresholds_json, label_data_sha256, analyzed_at, error, analysis_kind,
           result_schema_version, result_json, artifact_versions_json
         ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, 'wd_tagger', 1, ?, ?)
-        ON CONFLICT(source_id, sha256, model_id, model_revision, preprocessing_version)
+        ON CONFLICT(source_id, sha256, analysis_kind, model_id, model_revision, preprocessing_version)
         DO UPDATE SET provider = excluded.provider, status = excluded.status,
           rating = excluded.rating, rating_scores_json = excluded.rating_scores_json,
           general_tags_json = excluded.general_tags_json,
@@ -362,9 +366,11 @@ def command_doctor(arguments: argparse.Namespace) -> int:
 
 
 def command_analyze(arguments: argparse.Namespace) -> int:
-    connection, database_path = catalog.connect_database(arguments.database)
+    database_path = arguments.database
+    connection = worker_connection(database_path, readonly=True)
     decoder = worker_connection(database_path, readonly=True, check_same_thread=False)
     decoder.row_factory = sqlite3.Row
+    results = ResultBatches(connection, arguments.worker_run, ("specialized_analysis",))
     try:
         source = source_record(connection, arguments.source_identity)
         source_id = int(source["id"])
@@ -374,7 +380,7 @@ def command_analyze(arguments: argparse.Namespace) -> int:
         if only_failed_file and not arguments.force:
             failed_rows = connection.execute(
                 "SELECT DISTINCT sa.sha256 AS sha256 FROM specialized_analysis sa "
-                "WHERE sa.source_id = ? AND sa.model_id = ? AND sa.model_revision = ? "
+                "WHERE sa.source_id = ? AND sa.analysis_kind = 'wd_tagger' AND sa.model_id = ? AND sa.model_revision = ? "
                 "AND sa.preprocessing_version = ? AND sa.status = 'error'",
                 (source_id, MODEL_ID, MODEL_REVISION, PREPROCESSING_VERSION),
             ).fetchall()
@@ -417,6 +423,8 @@ def command_analyze(arguments: argparse.Namespace) -> int:
                     return sha, tagger._prepare(thumb), None
                 path = catalog.resolve_content_file(root, str(row["relative_path"]), sha, decoder, source_id)
                 return sha, tagger._prepare(path), None
+            except Image.DecompressionBombError:
+                return sha, None, timing_events.IMAGE_TOO_LARGE
             except Exception as error:
                 return sha, None, str(error)[:1000]
 
@@ -448,7 +456,7 @@ def command_analyze(arguments: argparse.Namespace) -> int:
                 },
             }
 
-        batch_size = 16 if (len(tagger.input.shape) == 4 and not isinstance(tagger.input.shape[0], int)) else 1
+        batch_size = arguments.batch_size if (sys.platform != "darwin" and len(tagger.input.shape) == 4 and not isinstance(tagger.input.shape[0], int)) else 1
         for start, chunk, loaded in prefetch_batches(
             candidates, max(batch_size, 16), load_tensor, workers=workers,
         ):
@@ -472,9 +480,13 @@ def command_analyze(arguments: argparse.Namespace) -> int:
             for offset_i, row in enumerate(chunk, start=1):
                 idx = start + offset_i
                 sha256 = str(row["sha256"])
+                if err_map.get(sha256) == timing_events.IMAGE_TOO_LARGE:
+                    timing_events.skip_large_image(sha256)
+                    continue
                 if sha256 in results_map:
                     result = results_map[sha256]
-                    save_result(connection, source_id, sha256, tagger, result, None, commit=False)
+                    with results.writing():
+                        save_result(results.db, source_id, sha256, tagger, result, None, commit=False)
                     succeeded += 1
                     if offset_i == len(chunk) or idx <= 5 or idx % 50 == 0:
                         timing_events.emit(
@@ -492,24 +504,27 @@ def command_analyze(arguments: argparse.Namespace) -> int:
                 else:
                     failed += 1
                     message = err_map.get(sha256, "decode failed")
-                    save_result(connection, source_id, sha256, tagger, None, message, commit=False)
+                    with results.writing():
+                        save_result(results.db, source_id, sha256, tagger, None, message, commit=False)
                     print(f"[{idx}/{total}] {sha256[:12]} ERROR: {message}", file=sys.stderr, flush=True)
-            connection.commit()
             if pace_ms > 0:
                 time.sleep(pace_ms / 1000.0)
+        results.close(publish=True)
         print(f"WD Tagger complete: succeeded={succeeded}; failed={failed}")
         return 1 if failed else 0
     except KeyboardInterrupt:
         print("WD Tagger stopped safely; completed SHA results were committed", file=sys.stderr)
         return 130
     finally:
+        results.close(publish=False)
         decoder.close()
         connection.close()
 
 
 def build_parser() -> argparse.ArgumentParser:
     parser = argparse.ArgumentParser(description="Local WD EVA02 tagger")
-    parser.add_argument("--database", default="~/.local/share/image-library/catalog.sqlite3")
+    parser.add_argument("--database")
+    parser.add_argument("--worker-run", type=Path)
     parser.add_argument("--model-dir", required=True)
     parser.add_argument("--general-threshold", type=float, default=DEFAULT_GENERAL_THRESHOLD)
     parser.add_argument("--character-threshold", type=float, default=DEFAULT_CHARACTER_THRESHOLD)
@@ -523,6 +538,7 @@ def build_parser() -> argparse.ArgumentParser:
     analyze.add_argument("--extension", default="")
     analyze.add_argument("--limit", type=int, default=20)
     analyze.add_argument("--preview-root", default="")
+    analyze.add_argument("--batch-size", type=int, choices=(1, 2, 4), default=4)
     analyze.add_argument("--workers", type=int, default=8)
     analyze.add_argument("--pace-ms", type=int, default=0)
     analyze.add_argument("--random", action="store_true")
@@ -542,7 +558,8 @@ def main() -> int:
     catalog.enable_line_buffered_stdio()
     parser = build_parser()
     arguments = parser.parse_args()
-    arguments.database = str(Path(arguments.database).expanduser())
+    if arguments.command == "analyze" and (arguments.database is None or arguments.worker_run is None):
+        parser.error("analyze requires --database and --worker-run")
     if getattr(arguments, "limit", 0) < 0:
         parser.error("--limit must be nonnegative")
     try:

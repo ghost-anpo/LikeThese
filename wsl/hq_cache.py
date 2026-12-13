@@ -8,9 +8,10 @@ atomically so every visual pipeline can safely share them.
 from __future__ import annotations
 
 import argparse
-from concurrent.futures import FIRST_COMPLETED, ProcessPoolExecutor, wait
+from concurrent.futures import FIRST_COMPLETED, ProcessPoolExecutor, ThreadPoolExecutor, wait
 import os
 from pathlib import Path
+from rendered_pixels import visible_pixels
 import re
 import signal
 import sqlite3
@@ -19,7 +20,7 @@ import tempfile
 import time
 from typing import Any, Iterable
 
-from PIL import Image, ImageOps
+from PIL import Image
 
 try:
     import catalog
@@ -29,7 +30,7 @@ except ImportError:  # pragma: no cover - package import fallback
     from . import catalog, heif_decode, timing_events
 
 
-DEFAULT_CACHE_ROOT = Path.home() / ".local/share/image-library/hq-cache"
+DEFAULT_CACHE_ROOT = Path(os.environ.get('IMAGE_LIBRARY_HQ_CACHE_ROOT', Path.home() / ".local/share/image-library/hq-cache"))
 DEFAULT_MAX_SIDE = 1280
 DEFAULT_JPEG_QUALITY = 92
 SHA256_RE = re.compile(r"^[0-9a-f]{64}$")
@@ -168,7 +169,7 @@ def decode_to_hq_jpeg(
     try:
         image = _open_heif(source) if source.suffix.casefold() in HEIF_EXTENSIONS else Image.open(source)
         with image:
-            result = ImageOps.exif_transpose(image).convert("RGB")
+            result = visible_pixels(image)
             if thumbnail is not None and not thumbnail.is_file():
                 write_thumbnail(result, thumbnail, 480, 78)
             width, height = result.size
@@ -202,7 +203,7 @@ def write_thumbnail(image: Image.Image, target: Path, max_side: int, quality: in
     try:
         thumbnail = image.copy()
         thumbnail.thumbnail((max_side, max_side), Image.Resampling.LANCZOS)
-        thumbnail.save(temporary, format="JPEG", quality=quality)
+        thumbnail.save(temporary, format="JPEG", quality=quality, optimize=max_side <= 480)
         if target.exists():
             return False
         os.replace(temporary, target)
@@ -332,9 +333,12 @@ def main(argv: list[str] | None = None) -> int:
     if arguments.limit < 0:
         raise SystemExit("--limit must not be negative")
     extensions = _extensions(arguments.extension)
+    signals = [signal.SIGINT, signal.SIGTERM]
+    if os.name == "nt":
+        signals.append(signal.SIGBREAK)
     previous_handlers = {
         signum: signal.signal(signum, _request_stop)
-        for signum in (signal.SIGINT, signal.SIGTERM)
+        for signum in signals
     }
     started = time.monotonic()
     succeeded = failed = 0
@@ -357,11 +361,16 @@ def main(argv: list[str] | None = None) -> int:
     total = len(jobs)
     workers = _worker_count(arguments.performance_tier)
     print(f"高清解码缓存：待处理 {total} 项，并行进程 {workers} 个", flush=True)
-    executor = ProcessPoolExecutor(max_workers=workers)
+    # On Windows a break during spawn can strand a suspended child holding
+    # the progress pipe open indefinitely. Keep native decoders in this worker.
+    pool = ThreadPoolExecutor if os.name == "nt" else ProcessPoolExecutor
+    executor = pool(max_workers=workers)
     job_iter = iter(jobs)
     max_in_flight = max(workers * 4, 16)
     futures: set[Any] = set()
     for _ in range(min(total, max_in_flight)):
+        if _STOP_REQUESTED:
+            break
         futures.add(executor.submit(_decode_job, next(job_iter)))
     last_wall = time.monotonic()
     try:
@@ -399,7 +408,7 @@ def main(argv: list[str] | None = None) -> int:
             for future in futures:
                 future.cancel()
     finally:
-        executor.shutdown(wait=not _STOP_REQUESTED, cancel_futures=True)
+        executor.shutdown(wait=os.name == "nt" or not _STOP_REQUESTED, cancel_futures=True)
         for signum, handler in previous_handlers.items():
             signal.signal(signum, handler)
     status = "stopped" if _STOP_REQUESTED else ("failed" if failed else "succeeded")

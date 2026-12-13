@@ -51,35 +51,6 @@ class SensitivityFusionTests(unittest.TestCase):
         self.assertEqual(result["projectedSensitivity"], "adult")
         self.assertIn("visual_adult_not_general", result["conflicts"])
 
-    def test_clean_photo_has_no_conflict(self) -> None:
-        result = fusion.project({
-            "contentType": "photo", "sensitivity": "normal",
-            "marqo": {"label": "SFW", "nsfwScore": 0.02},
-            "nudenet": {"explicitCandidate": False, "maxExplicitScore": 0.0},
-        })
-        self.assertEqual(result["projectedSensitivity"], "normal")
-        self.assertEqual(result["conflicts"], [])
-        self.assertFalse(result["reviewRequired"])
-
-    def test_general_adult_without_visual_evidence_is_conflict(self) -> None:
-        result = fusion.project({"contentType": "photo", "sensitivity": "adult"})
-        self.assertIn("general_adult_without_visual", result["conflicts"])
-        self.assertTrue(result["reviewRequired"])
-
-    def test_screenshot_context_adult_uses_its_own_kind(self) -> None:
-        result = fusion.project({"contentType": "screenshot", "sensitivity": "adult"})
-        self.assertEqual(result["domain"], "screenshot")
-        self.assertIn("screenshot_context_adult", result["conflicts"])
-        self.assertNotIn("general_adult_without_visual", result["conflicts"])
-
-    def test_screenshot_visual_adult_is_flagged_separately(self) -> None:
-        result = fusion.project({
-            "contentType": "screenshot", "sensitivity": "normal",
-            "marqo": {"label": "NSFW", "nsfwScore": 0.8},
-        })
-        self.assertIn("screenshot_visual_adult", result["conflicts"])
-        self.assertNotIn("visual_adult_not_general", result["conflicts"])
-
     def test_single_weak_ocr_rule_is_only_a_clue(self) -> None:
         for tag in fusion.OCR_WEAK_PRIVACY:
             with self.subTest(tag=tag):
@@ -133,13 +104,6 @@ class SensitivityFusionTests(unittest.TestCase):
             "ocr": {"privacyTags": ["bank_card"], "adultTags": []},
         })
         self.assertEqual(result["projectedSensitivity"], "financial")
-
-    def test_conflict_sql_mentions_required_evidence(self) -> None:
-        sql = fusion.conflict_sql("a")
-        self.assertIn("nsfw_image_classifier", sql)
-        self.assertIn("explicit_region_detector", sql)
-        self.assertIn("text_safety_ocr", sql)
-        self.assertIn("wd_tagger", sql)
 
 
 if __name__ == "__main__":

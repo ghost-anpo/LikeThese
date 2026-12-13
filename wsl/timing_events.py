@@ -103,6 +103,14 @@ def item(
     emit(**fields)
 
 
+IMAGE_TOO_LARGE = "DecompressionBombError"
+
+
+def skip_large_image(sha256: str, *, counted_by_progress: bool = False) -> None:
+    emit(type="sample" if counted_by_progress else "item", status="skipped",
+         sha256=sha256, errorCode=IMAGE_TOO_LARGE)
+
+
 def progress(checked, *, total=None, written=None, skipped=None, failed=None, written_by_type=None):
     emit(type="progress", current=checked, total=total, written=written, skipped=skipped,
          failed=failed, writtenByType=written_by_type)
@@ -184,8 +192,9 @@ class ItemTimer:
     def succeed(self) -> None:
         self.status = "succeeded"
 
-    def skip(self) -> None:
+    def skip(self, error_code: str = "") -> None:
         self.status = "skipped"
+        self.error_code = error_code
 
     def fail(self, error_code: str = "") -> None:
         self.status = "failed"

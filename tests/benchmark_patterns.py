@@ -6,6 +6,7 @@ the real server against its private copy of both databases.
 """
 
 import argparse
+import base64
 from collections import deque
 from functools import wraps
 from contextlib import closing
@@ -21,7 +22,9 @@ from urllib.request import Request, urlopen
 
 from playwright.sync_api import sync_playwright, expect
 
-from browser_smoke import PNG
+PNG = base64.b64decode(
+    "iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAQAAAC1HAwCAAAAC0lEQVR42mNk+M9QDwADhgGAWjR9awAAAABJRU5ErkJggg=="
+)
 
 
 def backup(source, destination):

@@ -1,0 +1,62 @@
+id = "aesthetic"
+name = "Aesthetic V2.5"
+version = "1"
+description = "给图片的美感和清晰度打分"
+capability = "aesthetic"
+recommended = true
+
+[model]
+repo = "discus0434/aesthetic-predictor-v2-5"
+revision = "v2.5-siglip-so400m-384"
+license = ""
+license_url = ""
+gated = false
+download_mb = 0
+vram_mb = 0
+
+[runtime]
+venv = "aesthetic"
+gpu = true
+
+[install]
+python = ">=3.12"
+requirements.linux = [
+    "torch==2.9.0",
+    "torchvision==0.24.0",
+    "aesthetic-predictor-v2-5==2024.12.18.1",
+    "transformers==4.53.1",
+    "huggingface-hub==0.34.4",
+    "numpy==2.5.5",
+    "pillow==13.0.0",
+    "pillow-heif==1.9.0",
+    "opencv-python-headless==5.1.0.95",
+]
+requirements.macos = [
+    "torch==2.9.0",
+    "torchvision==0.24.0",
+    "aesthetic-predictor-v2-5==2024.12.18.1",
+    "transformers==4.53.1",
+    "huggingface-hub==0.34.4",
+    "numpy==2.5.5",
+    "pillow==13.0.0",
+    "pillow-heif==1.9.0",
+    "opencv-python-headless==5.1.0.95",
+]
+
+[[install.models]]
+repo = "google/siglip-so400m-patch14-384"
+revision = "9fdffc58afc957d1a03a25b10dba0329ab15c2a3"
+files = ["config.json", "model.safetensors", "preprocessor_config.json"]
+local_dir = "models/aesthetic/siglip"
+
+[[install.models]]
+url = "https://github.com/discus0434/aesthetic-predictor-v2-5/raw/main/models/aesthetic_predictor_v2_5.pth"
+files = ["aesthetic_predictor_v2_5.pth"]
+local_dir = "models/aesthetic"
+
+[tasks]
+ids = ["aesthetic-scan"]
+
+[results]
+analysis_kind = "aesthetic_quality"
+model_id = "discus0434/aesthetic-predictor-v2-5"
