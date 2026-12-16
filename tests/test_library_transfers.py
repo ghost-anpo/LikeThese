@@ -106,7 +106,7 @@ class LibraryTransferTests(unittest.TestCase):
                            [("iPad/reuse.png", b"reuse"), ("again/reuse.png", b"reuse"),
                             ("iPad/copy.png", b"copy"), ("iPad/blocked.png", b"blocked")],
                            [("Arcaea/reuse.png", b"reuse"), ("Arcaea/blocked.png", b"other")])
-        planned = box.plan("iPad/reuse.png", "iPad/copy.png", "iPad/blocked.png", from_scope="iPad",
+        planned = box.plan("iPad/reuse.png", "iPad/copy.png", "iPad/blocked.png",
                            to_scope="Arcaea", placement="flat")
         self.assertEqual(planned["actions"], {"reuse": 1, "copy": 1, "conflict": 1})
         self.assertEqual(planned["duplicates"], 1)
@@ -118,6 +118,16 @@ class LibraryTransferTests(unittest.TestCase):
         self.assertEqual((box.target / "Arcaea/copy.png").read_bytes(), b"copy")
         self.assertEqual((box.target / "Arcaea/blocked.png").read_bytes(), b"other")
         self.assertEqual((box.source / "iPad/blocked.png").read_bytes(), b"blocked")
+
+    def test_scoped_move_keeps_identical_sibling_file(self):
+        box = self.sandbox("scoped", [("iPhone/a.png", b"same"), ("iPad/a.png", b"same")])
+        plan = box.plan("iPhone/a.png", from_scope="iPhone", placement="flat")
+        self.assertEqual(plan["duplicates"], 0)
+        moved = box.engine.run(plan["id"], box.from_id, scope="iPhone")
+        self.assertEqual(moved["states"], {"done": 1})
+        self.assertEqual((box.source / "iPad/a.png").read_bytes(), b"same")
+        self.assertFalse((box.source / "iPhone/a.png").exists())
+        self.assertEqual((box.target / "a.png").read_bytes(), b"same")
 
     def test_legacy_link_cannot_be_target_and_its_index_is_retained(self):
         box = self.sandbox("legacy", [("iPad/x.png", b"x")])
@@ -199,13 +209,39 @@ class LibraryTransferTests(unittest.TestCase):
         box.write(Path(str(box.source) + ".ocr") / "iPad/x.png.ocr.json",
                   json.dumps({"sha256": sha, "lines": [{"text": "score"}]}).encode())
 
+    def test_retry_ocr_failure_preserves_copy_ownership_and_undo(self):
+        box = self.sandbox("retry", [("iPad/x.png", b"a")])
+        sha = box.sha("iPad/x.png")
+        self._seed_analysis(box, sha)
+        plan = box.plan("iPad/x.png", placement="flat")
+        sidecar = Path(str(box.source) + ".ocr") / "iPad/x.png.ocr.json"
+        saved = sidecar.read_bytes()
+        sidecar.unlink()
+        with self.assertLogs("library_transfers", level="WARNING"):
+            failed = box.engine.run(plan["id"], box.from_id)
+        self.assertEqual(failed["states"], {"failed": 1})
+        self.assertEqual((box.source / "iPad/x.png").read_bytes(), b"a")
+        self.assertFalse(box.rows("SELECT id FROM assets WHERE source_id=?", (box.to_id,)))
+        box.write(sidecar, saved)
+        with closing(box.store.connect()) as db, db:
+            db.execute("""INSERT INTO specialized_analysis(source_id,sha256,model_id,model_revision,
+                        preprocessing_version,provider,status,analyzed_at,analysis_kind,result_json)
+                        VALUES(?,?,'test-ocr','old',1,'fixture','succeeded','2000','text_safety_ocr',?)""",
+                       (box.from_id, sha, json.dumps({"ocrSidecar": {"relativePath": "x.png.ocr.json"}})))
+        done = box.engine.run(plan["id"], box.from_id, retry_failed=True)
+        self.assertEqual(done["states"], {"done": 1})
+        self.assertEqual((box.target / "x.png").read_bytes(), b"a")
+        box.engine.revert(plan["id"], box.from_id)
+        self.assertEqual((box.source / "iPad/x.png").read_bytes(), b"a")
+        self.assertFalse((box.target / "x.png").exists())
+
     def test_every_saved_step_and_trash_commit_resume_to_same_state(self):
         baseline = self.sandbox("uninterrupted", [("iPad/x.png", b"a"), ("again/x.png", b"a")])
         self._seed_analysis(baseline, baseline.sha("iPad/x.png"))
         plan = baseline.plan("iPad/x.png", from_scope="iPad", placement="flat")
         baseline.engine.run(plan["id"], baseline.from_id)
         expected = baseline.state()
-        for state in ("pending", "placed", "registered", "carried", "removed", "done", "trash", "published"):
+        for state in ("pending", "placed", "carried", "removed", "done", "trash", "published"):
             with self.subTest(state=state):
                 box = self.sandbox(state, [("iPad/x.png", b"a"), ("again/x.png", b"a")])
                 self._seed_analysis(box, box.sha("iPad/x.png"))

@@ -688,12 +688,16 @@ def reuse_analysis(db, source_id, shas, *, from_source_id=None):
         newest = f"d.{timestamp} DESC, " if timestamp else ""
         partition = ", ".join("d." + key for key in ("sha256", *keys))
         donors, missing, shared = _reuse_eligibility(db, table, keys, extra)
+        # A fixed donor lets SQLite seek by (source_id, sha256) instead of scanning
+        # every library for every transferred file.
+        donor_filter = "AND d.source_id=:donor" if from_source_id is not None else ""
+        join = "CROSS JOIN" if from_source_id is not None else "JOIN"
         selection = f"""
             SELECT d.*, row_number() OVER (
                 PARTITION BY {partition} ORDER BY {newest}d.source_id
             ) AS donor_rank
-            FROM json_each(:shas) wanted JOIN main.{table} d ON d.sha256=wanted.value
-            WHERE {donors} AND (:donor IS NULL OR d.source_id=:donor) AND {missing} AND NOT ({shared})
+            FROM json_each(:shas) wanted {join} main.{table} d ON d.sha256=wanted.value
+            WHERE {donors} {donor_filter} AND {missing} AND NOT ({shared})
         """
         if table == "asset_color_spectrum" and "ai_input_provenance" in tables:
             # Spectrum and its provenance must come from the same donor.

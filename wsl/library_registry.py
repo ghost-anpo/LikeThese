@@ -235,7 +235,7 @@ class LibraryRegistry:
             raise ValueError("图库未注册")
         return row
 
-    def register(self, path, name, trash_root):
+    def register(self, path, name, trash_root, *, independent=False):
         root = catalog.resolve_source(str(local_path(path)), self.store.database_path)
         if overlaps(root, trash_root) or overlaps(root, Path(__file__).resolve().parents[1]):
             raise ValueError("图库不能与项目回收站或源码目录重叠")
@@ -247,6 +247,8 @@ class LibraryRegistry:
             if any(overlaps(root, Path(row[0])) for row in db.execute("SELECT DISTINCT trash_root FROM trash_items")):
                 raise ValueError("图库目录与已使用的回收站目录重叠")
             sources = list(db.execute("SELECT id, linux_root FROM sources ORDER BY id"))
+            if independent and any(overlaps(root, Path(source["linux_root"])) for source in sources):
+                raise ValueError("目标须是独立文件夹，不能与已有图库相同、包含已有图库或位于其中")
             row = next((row for row in sources if _path_key(root) == _path_key(row["linux_root"])), None)
             if row:
                 source_id = row["id"]

@@ -323,6 +323,8 @@ def build_command(
         command = [sys.executable, str(Path(__file__).with_name("library_transfers.py")),
                    "--database", self.database, "--trash-root", str(self.transfer_trash_root()),
                    "--transfer", transfer]
+        if name == "library-transfer" and parameters.get("retryFailed") is True:
+            command.append("--retry-failed")
         if name == "library-transfer-revert":
             command.append("--revert")
             item = parameters.get("itemId")

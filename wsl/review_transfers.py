@@ -36,7 +36,7 @@ class ReviewTransfers:
                 raise ValueError("请先打开一个相册")
             shas = list(scores)
         else:
-            shas = selected_hashes(body)
+            shas = selected_hashes(body, limit=10_000)
             if scores is not None and any(sha not in scores for sha in shas):
                 raise ValueError("有选中的图片不在当前匹配结果里，请刷新后重新选择")
         new_folder = multimodel_insights.require_boolean(body.get("newFolder", False), "新建子文件夹")
@@ -106,7 +106,11 @@ class ReviewTransfers:
                 if action == "revert" or job["name"] != "library-transfer":
                     raise ValueError("请等当前操作完成，或先停止这批移动")
             elif action == "run":
-                if batch["status"] in ("done", "reverted"):
+                retry = multimodel_insights.require_boolean(body.get("retryFailed", False), "重试失败项")
+                if retry and not any(item["status"] == "failed" and item["target_action"] != "conflict"
+                                     and item["trash_batch_id"] is None for item in batch["items"]):
+                    raise ValueError("没有可重试的移动项")
+                if batch["status"] == "reverted" or (batch["status"] == "done" and not retry):
                     raise ValueError("这批移动已经结束，请重新预览")
                 remember = multimodel_insights.require_boolean(body.get("remember", False), "记住相册去向")
                 if remember and batch["template_id"] is not None:
@@ -117,7 +121,7 @@ class ReviewTransfers:
                     with closing(self.transfers.store.connect()) as db, db:
                         db.execute("UPDATE pattern_templates SET transfer_destination_json=? WHERE id=? AND source_id=?",
                                    (value, batch["template_id"], source_id))
-                manager.start("library-transfer", {"transferId": transfer}, enqueue=True)
+                manager.start("library-transfer", {"transferId": transfer, "retryFailed": retry}, enqueue=True)
             else:
                 item_id = body.get("itemId")
                 if item_id is not None and (type(item_id) is not int or not any(

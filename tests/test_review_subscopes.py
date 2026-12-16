@@ -86,6 +86,24 @@ class ReviewSubScopes(unittest.TestCase):
             self.assertEqual(response.status, status, (path, raw[:1200]))
             return json.loads(raw) if response.headers.get_content_type() == "application/json" else raw
 
+    def test_folder_overview_respects_current_privacy_and_sibling_boundary(self):
+        inside = self.shas["Cap_%/desktop.png"]
+        outside = self.shas["CapXX/other.png"]
+        self.app.store.save_privacy_decisions([inside, outside], "normal")
+        with closing(self.app.store.connect()) as db, db:
+            db.executemany("""INSERT INTO asset_metadata
+                (source_id,sha256,status,extractor_version,source_app,extracted_at)
+                VALUES(1,?,'ok',1,?,'now')""", [(inside, "Camera"), (outside, "Other")])
+        folder = self.app.for_library(1, "Cap_%")
+        def apps():
+            return folder.store.list_places("safe", visual_rating=True, filters_only=True)["sourceApps"]
+        self.assertEqual(apps(), [{"sourceApp": "Camera"}])
+        query = {"classification": ["all"], "rating": ["safe"]}
+        self.assertEqual(folder.gallery_overview(query, space="safe")["shas"], [inside])
+        self.app.store.save_privacy_decisions([inside], "nsfw")
+        self.assertEqual(folder.gallery_overview(query, space="safe")["shas"], [])
+        self.assertEqual(apps(), [])
+
     def test_library_rebind_and_delete_index_only(self):
         renamed = self.root / "Main-new"
         self.source.rename(renamed)

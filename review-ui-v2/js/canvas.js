@@ -5,7 +5,7 @@ import { $, button, fileName, node, ocrClue, protectedItem, run, toast } from '.
 import { galleryParams, hasFilters, resetFilters, navigate, prefs, rememberPosition, route } from './state.js';
 import { analysis, assetDate, assetSizeParts, categoryName, deviceInfo, ratingName, scoreText } from './metadata.js';
 import { spectrumParams, spectrumProgress } from './spectrum.js';
-import { syncDock, syncDockPrivacy } from './dock.js';
+import { invalidateFacets, syncDock, syncDockPrivacy } from './dock.js';
 import { hideOverview, inCollection, redrawOverview, initOverview, gridHit, gridStroke, refreshGridSelection, gridRanges, showGrid, resizeGrid, currentAnchor } from './overview.js';
 
 import { displayBulk, initBulk } from './bulk.js';
@@ -634,6 +634,7 @@ export async function refreshScannedFiles(done) {
 }
 
 export async function refreshCanvasRatings() {
+  invalidateFacets();
   const previous = [...selected];
   const previousAnchor = anchor;
   const version = restoreSequence + 1;

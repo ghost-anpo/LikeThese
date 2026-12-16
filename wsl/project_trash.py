@@ -15,12 +15,12 @@ import catalog
 from library_registry import local_path, overlaps
 
 
-def selected_hashes(body):
+def selected_hashes(body, *, limit=1000):
     values = body.get("sha256s", [body.get("sha256")])
-    if not isinstance(values, list) or not 1 <= len(values) <= 1000 or not all(
+    if not isinstance(values, list) or not 1 <= len(values) <= limit or not all(
         isinstance(sha, str) and re.fullmatch(r"[a-f0-9]{64}", sha) for sha in values
     ):
-        raise ValueError("请选择 1–1000 个有效的 SHA-256")
+        raise ValueError(f"请选择 1–{limit} 个有效的 SHA-256")
     return list(dict.fromkeys(values))
 
 
@@ -128,7 +128,7 @@ class ProjectTrash:
             return dict(path=str(self.root(db)), totalBytes=sum(row["sizeBytes"] for row in rows),
                         items=[dict(row) for row in rows])
 
-    def move(self, source_id, shas, reason, *, allow_trashed=False, batch=None):
+    def move(self, source_id, shas, reason, *, allow_trashed=False, batch=None, scope=""):
         if batch is not None:
             with closing(self.store.connect()) as db:
                 if db.execute("SELECT 1 FROM trash_items WHERE source_id=? AND batch_id=?",
@@ -147,6 +147,8 @@ class ProjectTrash:
                     WHERE source_id=? AND state='active' AND sha256 IN ({','.join('?' for _ in shas)})
                     ORDER BY id
                 """, (source_id, *shas)).fetchall()
+                if scope:
+                    rows = [row for row in rows if row["relative_path"].startswith(scope + "/")]
                 missing = set(shas) - {row["sha256"] for row in rows}
                 if missing and allow_trashed:
                     missing.difference_update(sha for (sha,) in db.execute(

@@ -590,7 +590,7 @@ class GalleryInsights:
             "topCameras": [dict(row) for row in top_cameras],
         }
 
-    def list_places(self, space: str = "all", *, visual_rating: bool = False) -> dict[str, Any]:
+    def list_places(self, space: str = "all", *, visual_rating: bool = False, filters_only: bool = False) -> dict[str, Any]:
         """Aggregate offline-geocoded shooting locations and camera models with privacy-safe covers."""
         library = """WITH library AS (
             SELECT sha256 FROM assets WHERE source_id = :source AND state = 'active'
@@ -617,6 +617,24 @@ class GalleryInsights:
             connection.execute("BEGIN")
             source_id = self.source_id(connection)
             source_params = {"source": source_id}
+            if filters_only:
+                from collections import Counter
+
+                # Only the three option lists are needed. Skip cover ranking and GPS aggregation.
+                counts = [Counter(), Counter(), Counter()]
+                for row in connection.execute(f"""{library}
+                    SELECT m.source_app, m.camera_model, m.location_label
+                    FROM scoped_library q CROSS JOIN asset_metadata m
+                    ON m.source_id=:source AND m.sha256=q.sha256""", source_params):
+                    for counter, value in zip(counts, row):
+                        if value and value.strip():
+                            counter[value] += 1
+                return {
+                    key: [{field: value} for value, _ in counter.most_common()]
+                    for key, field, counter in zip(
+                        ("sourceApps", "cameras", "places"), ("sourceApp", "cameraModel", "locationLabel"), counts
+                    )
+                }
             rows = connection.execute(
                 f"""{library}
                 SELECT m.location_label AS locationLabel,

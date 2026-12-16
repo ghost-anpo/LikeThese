@@ -222,6 +222,13 @@ class OutputCopyTests(CatalogFixture):
                 self.assertEqual(safe_names(), {"done.jpg", "model_pending.png"})
             with patch.object(copier.multimodel_insights, "unrated_visible", False):
                 self.assertEqual(safe_names(), {"done.jpg"})
+                selected = [digest(data) for data in self.payloads.values()]
+                selected.extend(f"{i:064x}" for i in range(1277 - len(selected)))
+                plan = copier.plan_output(
+                    connection, self.identity, str(self.root / "output-safe"),
+                    sha256s=selected, classification="all", nsfw_level="safe",
+                )
+                self.assertEqual([item["relativePath"] for item in plan["items"]], ["done.jpg"])
         finally:
             connection.close()
 

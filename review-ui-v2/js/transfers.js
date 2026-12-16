@@ -1,5 +1,6 @@
 import { api, mediaURL, url } from './api.js';
 import { $, button, node, protectedItem, run, toast } from './dom.js';
+import { refreshLibraries } from './libraries.js';
 import { prefs, route } from './state.js';
 
 const dialog = $('transfer-dialog');
@@ -7,7 +8,9 @@ export const transferChanges = new EventTarget();
 const endpoint = (id, action) => '/api/transfers/' + id + (action ? '/' + action : '');
 const post = (path, body = {}) => api(path, { method: 'POST', body });
 const action = (label, handler, primary = false) => button(label, () => run(handler), 'cap-btn' + (primary ? ' primary' : ''));
-const wait = () => new Promise((resolve) => setTimeout(resolve, 240));
+const wait = (size) => new Promise((resolve) => setTimeout(resolve, size > 200 ? 1100 : 350));
+const retryable = batch => batch.items.filter(item =>
+  item.status === 'failed' && item.target_action !== 'conflict' && item.trash_batch_id == null).length;
 const moved = (batch) => batch.states.done || 0;
 const completed = (batch) => moved(batch) + (batch.states.failed || 0) + (batch.states.reverted || 0);
 const active = ({ job }) => ['queued', 'running'].includes(job?.status);
@@ -49,7 +52,7 @@ function notifyChanged() {
 async function monitor(batch, changed = () => {}) {
   while (active(batch)) {
     changed(batch);
-    await wait();
+    await wait(batch.items.length);
     batch = await api(endpoint(batch.id));
   }
   changed(batch);
@@ -99,7 +102,10 @@ function batchProgress(batch) {
   function update(current) {
     progress.value = completed(current);
     status.textContent = current.job?.status === 'queued' ? '正在等待其他任务完成' :
-      '已完成 ' + number(completed(current)) + ' / ' + number(current.items.length);
+      '已处理 ' + number(completed(current)) + ' / ' + number(current.items.length) +
+      ' · 已移动 ' + number(moved(current)) + ' · 失败 ' + number(current.states.failed);
+    const failure = current.items.find(item => item.status === 'failed' && item.error);
+    if (failure && !prefs.shield) status.textContent += ' · ' + failure.error.split('：').slice(1).join('：');
   }
   update(batch);
   return update;
@@ -114,17 +120,20 @@ function heading() {
 function interrupted(batch) {
   const rest = batch.items.length - completed(batch);
   const footer = node('footer', 'work-actions transfer-footer');
-  const resume = action('继续移动', async () => {
+  const retry = retryable(batch);
+  const resume = action(retry ? '重试 ' + number(retry) + ' 项' + (rest ? '并继续移动' : '') : '继续移动', async () => {
     resume.disabled = true;
     try {
-      await start(batch);
+      await start(batch, false, Boolean(retry));
     } finally {
       resume.disabled = false;
     }
   }, true);
   footer.append(action('关闭', () => dialog.close()), resume);
-  dialog.replaceChildren(heading(), node('p', '', '上次移动到 ' + batch.targetDisplay + ' 还剩 ' + number(rest) + ' 张'),
-    node('p', 'work-muted', '可以从停止的位置继续。'), footer);
+  const summary = batch.targetDisplay + ' · 已移动 ' + number(moved(batch)) +
+    ' · 待处理 ' + number(rest) + ' · 失败 ' + number(batch.states.failed);
+  dialog.replaceChildren(heading(), node('p', '', summary),
+    node('p', 'work-muted', retry ? '将核对已有副本，成功后把来源文件移入项目回收站。' : '可以从停止的位置继续。'), footer);
   dialog.oncancel = null;
 }
 
@@ -144,8 +153,8 @@ async function follow(batch) {
   }
 }
 
-async function start(batch, remember = false) {
-  await follow(await post(endpoint(batch.id, 'run'), { remember }));
+async function start(batch, remember = false, retryFailed = false) {
+  await follow(await post(endpoint(batch.id, 'run'), { remember, retryFailed }));
 }
 
 function previewDetails(batch) {
@@ -163,7 +172,7 @@ function previewDetails(batch) {
     counts.append(node('li', '', number(batch.manualConflicts) + ' 处人工设置不同，将保留目标里的设置'));
   }
   content.append(counts);
-  if (batch.duplicates) content.append(node('p', '', '来源图库里另有 ' + number(batch.duplicates) + ' 份相同副本，会一起移走。'));
+  if (batch.duplicates) content.append(node('p', '', '当前范围里另有 ' + number(batch.duplicates) + ' 份相同副本，会一起移走。'));
   const evidence = [
     ['metadata', '拍摄信息'], ['organization', '人工分类'], ['privacy', '隐私标记'],
     ['notes', '备注'], ['analysis', '模型识别'], ['ocr', '识别出的文字'],
@@ -253,6 +262,50 @@ async function configure(context, libraries) {
   let busy = false;
   let folderVersion = 0;
   let folder = '';
+  const add = node('details', 'library-form');
+  const path = node('input');
+  path.type = 'text';
+  path.placeholder = '已有文件夹的完整路径';
+  const feedback = node('p', 'work-muted');
+  feedback.setAttribute('role', 'status');
+  add.open = !libraries.some(({ offline }) => !offline);
+  form.hidden = add.open;
+  const register = action('添加并选中', async () => {
+    if (busy) return;
+    if (!path.value.trim()) {
+      path.focus();
+      return;
+    }
+    changed();
+    busy = true;
+    buttons();
+    feedback.textContent = '正在添加图库…';
+    try {
+      const { id } = await post('/api/libraries?sourceId=&subScope=', {
+        path: path.value.trim(), independent: true, activate: false,
+      });
+      run(refreshLibraries);
+      if (!add.isConnected) return;
+      const name = path.value.trim().split(/[\\/]/).filter(Boolean).pop();
+      target.add(new Option(name, id));
+      target.value = id;
+      path.value = '';
+      add.open = false;
+      form.hidden = false;
+      create.input.checked = false;
+      paths.hidden = false;
+      newFolder.hidden = true;
+      await loadFolders();
+    } catch (error) {
+      feedback.textContent = error.message;
+    } finally {
+      busy = false;
+      buttons();
+    }
+  }, true);
+  add.append(node('summary', '', '添加目标图库'),
+    node('p', 'work-muted', '请先在现有图库之外建好文件夹。添加后仍保留当前选择，确认移动前不会改动原件。只需副本可使用「导出」。'),
+    label('目标文件夹', path), register);
   const preview = action('预览移动', generate, true);
   const confirmMove = action('', async () => {
     busy = true;
@@ -270,8 +323,9 @@ async function configure(context, libraries) {
   function buttons() {
     const planned = batch?.items.length - (batch?.actions.conflict || 0);
     form.inert = busy;
+    add.inert = busy;
     preview.disabled = busy || !target.value || (create.input.checked && !folderName.value.trim());
-    preview.hidden = Boolean(batch);
+    preview.hidden = form.hidden || Boolean(batch);
     confirmMove.hidden = !batch;
     confirmMove.disabled = busy || !planned;
     confirmMove.textContent = '移动 ' + number(planned) + ' 张';
@@ -279,6 +333,7 @@ async function configure(context, libraries) {
   }
   function changed() {
     batch = null;
+    feedback.textContent = '';
     output.replaceChildren();
     buttons();
   }
@@ -327,6 +382,7 @@ async function configure(context, libraries) {
     busy = true;
     buttons();
     try {
+      feedback.textContent = '正在检查目标文件和重名冲突…';
       const values = new FormData(form);
       batch = await post(url('/api/transfers/preview', { rating: route.rating }), {
         selection: values.get('selection'), sha256s: selected, templateId: template?.id,
@@ -335,18 +391,18 @@ async function configure(context, libraries) {
         placement: values.get('placement'), conflictMode: suffix.input.checked ? 'suffix' : 'skip',
       });
       suffix.element.hidden = !batch.actions.conflict && !suffix.input.checked;
+      feedback.textContent = '';
       if (dialog.open) output.replaceChildren(previewDetails(batch));
+    } catch (error) {
+      feedback.textContent = error.message;
     } finally {
       busy = false;
       buttons();
     }
   }
 
-  dialog.replaceChildren(heading(), form, output, footer);
+  dialog.replaceChildren(heading(), add, form, feedback, output, footer);
   dialog.oncancel = null;
-  if (!libraries.some(({ offline }) => !offline)) {
-    form.replaceChildren(node('p', '', '还没有别的图库可以移过去。可以在设置里添加一个。'));
-  }
   buttons();
   if (target.value) await loadFolders(remembered?.scope);
 }
@@ -397,6 +453,13 @@ export async function showTransferHistory(container, signal) {
       const canRevert = ['done', 'stopped'].includes(batch.status) && !active(batch);
       actions.replaceChildren();
       if (canRevert) actions.append(action('撤回整批', () => undo(batch)));
+      if (canRevert && batch.status === 'done' && retryable(batch)) {
+        actions.append(action('重试失败项', () => {
+          if (dialog.open) return;
+          dialog.showModal();
+          interrupted(batch);
+        }));
+      }
       if (['stopped', 'running'].includes(batch.status)) {
         actions.append(action(active(batch) ? '查看进度' : '继续移动', async () => {
           if (dialog.open) return;

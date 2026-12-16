@@ -1,4 +1,4 @@
-import { api, latest, url } from './api.js';
+import { api, cancel, latest, url } from './api.js';
 import { $, button, run, toggle } from './dom.js';
 import { navigate, prefs, resetFilters, route, setPreference, types } from './state.js';
 
@@ -16,6 +16,7 @@ let closeTimer;
 let searchTimer;
 let facets;
 let facetsRating;
+let pendingFacets;
 
 function setStrip(name) {
   if (!options.hidden && name !== 'filter') return;
@@ -29,6 +30,7 @@ function setStrip(name) {
     item.querySelector('.rail-btn').setAttribute('aria-expanded', String(open));
   });
   if (name !== 'filter') showMore(false);
+  else run(fetchFacets);
 }
 
 export function closeDock() {
@@ -75,7 +77,7 @@ function applyOptions(id, entries, label, mask = false) {
 }
 
 function renderFacets() {
-  if (!facets) return;
+  if (!facets || facetsRating !== route.rating) return;
   const [places, dates] = facets;
   applyOptions('source-app', (places.sourceApps || []).map((item) => [item.sourceApp, item.sourceApp]), '全部来源');
   applyOptions('camera', (places.cameras || []).map((item) => [item.cameraModel, item.cameraModel]), '全部设备');
@@ -85,18 +87,45 @@ function renderFacets() {
   ]), '全部月份');
 }
 
+export function invalidateFacets() {
+  cancel('facets');
+  pendingFacets = facets = facetsRating = undefined;
+  for (const id of ['source-app', 'camera', 'location', 'month']) {
+    $(id).replaceChildren(new Option('正在加载…', ''));
+    $(id).disabled = true;
+  }
+  if (!options.hidden) run(fetchFacets);
+}
+
 async function fetchFacets() {
-  if (facetsRating === route.rating) return;
   const { rating } = route;
-  const results = await latest('facets', (signal) => Promise.all([
-    api(url('/api/places', { rating }), { signal }),
-    api(url('/api/gallery/dates', { rating, covers: 0 }), { signal })
-  ]));
-  if (!results || rating !== route.rating) return;
-  facets = results;
-  facetsRating = rating;
-  renderFacets();
-  syncDock();
+  if (facetsRating === rating || pendingFacets?.rating === rating) return;
+  const request = { rating };
+  pendingFacets = request;
+  const controls = ['source-app', 'camera', 'location', 'month'].map(id => $(id));
+  for (const control of controls) {
+    control.disabled = true;
+    control.replaceChildren(new Option('正在加载…', ''));
+  }
+  try {
+    const results = await latest('facets', (signal) => Promise.all([
+      api(url('/api/gallery/facets', { rating }), { signal }),
+      api(url('/api/gallery/dates', { rating, covers: 0 }), { signal })
+    ]));
+    if (!results || rating !== route.rating) return;
+    facets = results;
+    facetsRating = rating;
+    renderFacets();
+    syncDock();
+  } finally {
+    if (pendingFacets === request) {
+      pendingFacets = undefined;
+      for (const control of controls) {
+        control.disabled = facetsRating !== route.rating;
+        if (control.disabled) control.replaceChildren(new Option('重新打开以加载', ''));
+      }
+    }
+  }
 }
 
 function showMore(open) {
@@ -120,6 +149,7 @@ function syncField(id, value) {
 }
 
 export function syncDock(total = null) {
+  if ((pendingFacets || facets) && (pendingFacets?.rating ?? facetsRating) !== route.rating) invalidateFacets();
   search.placeholder = route.mode === 'semantic' ? '描述画面或输入图片中的文字…' : '搜索文件名、截图文字或年份…';
   if (search.value.trim() !== route.q && document.activeElement !== search) search.value = route.q;
   toggle('[data-search-mode]', 'searchMode', route.mode);

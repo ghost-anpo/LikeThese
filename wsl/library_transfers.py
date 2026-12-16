@@ -4,6 +4,7 @@ from collections import Counter
 from contextlib import closing
 import argparse
 import errno
+import hashlib
 import json
 import logging
 import os
@@ -17,7 +18,7 @@ import catalog
 import timing_events
 from apple_metadata_importer import REUSABLE, reuse_analysis
 from copier import _publish_verified
-from library_registry import overlaps, paths_below, resolve_directory, scope_parts
+from library_registry import overlaps, resolve_directory, scope_parts
 from project_trash import ProjectTrash, _matches, _rename_noreplace, checked_path
 from text_scanner import sidecar_relative_path
 
@@ -167,18 +168,19 @@ class LibraryTransfers:
                 raise ValueError("当前图库里没有这个模板")
             paths = {}
             for row in db.execute("""
-                SELECT a.* FROM json_each(?) wanted JOIN assets a ON a.sha256=wanted.value
+                SELECT a.* FROM assets a
                 WHERE a.source_id=? AND a.state='active'
+                  AND a.sha256 IN (SELECT value FROM json_each(?))
                 ORDER BY a.relative_path
-            """, (json.dumps(list(dict.fromkeys(shas))), from_id)):
-                paths.setdefault(row["sha256"], []).append(row)
+            """, (from_id, json.dumps(list(dict.fromkeys(shas))))):
+                if not scope or row["relative_path"].startswith(scope + "/"):
+                    paths.setdefault(row["sha256"], []).append(row)
             tables = _tables(db)
             reserved = set()
             items = []
             for sha in dict.fromkeys(shas):
                 matches = paths.get(sha, ())
-                asset = next((row for row in matches
-                              if not scope or paths_below(scope)[0] <= row["relative_path"] < paths_below(scope)[1]), None)
+                asset = matches[0] if matches else None
                 if asset is None:
                     raise ValueError("有选中的图片已离开当前目录，请刷新后重新预览")
                 original = Path(asset["relative_path"])
@@ -332,14 +334,21 @@ class LibraryTransfers:
     def _copy_ocr(db, batch, item, from_root, to_root):
         from_id, to_id = batch["from_source_id"], batch["to_source_id"]
         sha = item["sha256"]
+        # Older revisions can point at a previous library root. Only one sidecar
+        # fits the destination path, so take the latest verified revision.
+        copied = missing = False
         for row in db.execute("""
             SELECT * FROM specialized_analysis WHERE source_id=? AND sha256=? AND analysis_kind='text_safety_ocr'
+            ORDER BY analyzed_at DESC, id DESC
         """, (from_id, sha)).fetchall():
-            if db.execute("""
-                SELECT 1 FROM specialized_analysis
+            existing = db.execute("""
+                SELECT result_json FROM specialized_analysis
                 WHERE source_id=? AND sha256=? AND analysis_kind='text_safety_ocr'
                   AND model_id=? AND model_revision=? AND preprocessing_version=?
-            """, (to_id, sha, *(row[key] for key in _ANALYSIS_KEY))).fetchone():
+            """, (to_id, sha, *(row[key] for key in _ANALYSIS_KEY))).fetchone()
+            if existing:
+                if (json.loads(existing[0] or "{}").get("ocrSidecar") or {}).get("relativePath"):
+                    copied = True
                 continue
             data = dict(row)
             data.pop("id")
@@ -348,15 +357,28 @@ class LibraryTransfers:
                 result = json.loads(data["result_json"])
                 info = result.get("ocrSidecar")
                 if info and info.get("relativePath"):
+                    if copied:
+                        continue
                     original = checked_path(Path(str(from_root) + ".ocr"), info["relativePath"])
+                    if not original.is_file():
+                        missing = True
+                        continue
+                    payload = original.read_bytes()
+                    if json.loads(payload).get("sha256") != sha:
+                        missing = True
+                        continue
                     relative = sidecar_relative_path(item["to_relative_path"])
                     destination = checked_path(Path(str(to_root) + ".ocr"), relative)
                     destination.parent.mkdir(parents=True, exist_ok=True)
-                    _publish_verified(original, destination, catalog.hash_file(original))
+                    _publish_verified(original, destination, hashlib.sha256(payload).hexdigest())
+                    copied = True
                     info["relativePath"] = relative
                     data["result_json"] = json.dumps(result, ensure_ascii=False)
             db.execute(f"INSERT INTO specialized_analysis({', '.join(data)}) VALUES({', '.join('?' for _ in data)})",
                        tuple(data.values()))
+
+        if missing and not copied:
+            raise ValueError("未找到与原图匹配的文字识别附件，已保留来源文件")
 
     def _carry(self, db, batch, item, from_root, to_root):
         sha = item["sha256"]
@@ -393,8 +415,10 @@ class LibraryTransfers:
             if not _matches(path, sha):
                 raise ValueError("目标文件缺失或内容已变化，请检查目标目录")
             with db:
+                # Publish the target in the catalog together with its privacy decisions.
                 self._register(db, batch, item, path)
-                db.execute("UPDATE library_transfer_items SET status='registered' WHERE id=?", (item_id,))
+                self._carry(db, batch, item, from_root, to_root)
+                db.execute("UPDATE library_transfer_items SET status='carried' WHERE id=?", (item_id,))
             return
         if state == "registered":
             with db:
@@ -408,7 +432,7 @@ class LibraryTransfers:
             with db:
                 db.execute("UPDATE library_transfer_items SET trash_batch_id=? WHERE id=?", (trash_batch, item_id))
             label = " / ".join(filter(None, (to_name, batch["to_scope"])))
-            result = self.trash.move(from_id, [sha], f"已移到 {label}", batch=trash_batch)
+            result = self.trash.move(from_id, [sha], f"已移到 {label}", batch=trash_batch, scope=batch["from_scope"])
             if result["errors"]:
                 raise ValueError("部分原件未能移进回收站，请在操作历史里查看并撤回这项移动")
             with db:
@@ -416,19 +440,27 @@ class LibraryTransfers:
             return
         if state == "removed":
             with db:
-                db.execute("INSERT INTO transferred_contents VALUES (?,?,?)",
-                           (from_id, sha, batch["id"]))
+                if not db.execute("SELECT 1 FROM assets WHERE source_id=? AND sha256=? AND state='active'",
+                                  (from_id, sha)).fetchone():
+                    db.execute("INSERT INTO transferred_contents VALUES (?,?,?)",
+                               (from_id, sha, batch["id"]))
                 db.execute("UPDATE library_transfer_items SET status='done' WHERE id=?", (item_id,))
 
-    def run(self, transfer, source_id, *, should_stop=lambda: False, progress=lambda *_: None, scope=None):
+    def run(self, transfer, source_id, *, should_stop=lambda: False, progress=lambda *_: None, scope=None, retry_failed=False):
         with closing(self.store.connect()) as db:
             batch = self._batch(db, transfer, source_id)
             if scope is not None and scope != batch["from_scope"]:
                 raise ValueError("请从当时发起移动的目录继续")
-            if batch["status"] in ("done", "reverted"):
+            if batch["status"] == "reverted" or (batch["status"] == "done" and not retry_failed):
                 return self.detail(transfer, source_id)
             from_root, to_root, to_name = self._roots(db, batch)
             with db:
+                if retry_failed:
+                    # Re-enter through _place to verify existing copies and preserve undo ownership.
+                    # Never restart entries that may already have moved a source file.
+                    db.execute("""UPDATE library_transfer_items SET status='pending', error=NULL
+                                  WHERE transfer_id=? AND status='failed' AND target_action<>'conflict'
+                                  AND trash_batch_id IS NULL""", (transfer,))
                 db.execute("UPDATE library_transfers SET status='running' WHERE id=?", (transfer,))
             items = db.execute("SELECT id,status FROM library_transfer_items WHERE transfer_id=? ORDER BY id",
                                (transfer,)).fetchall()
@@ -575,6 +607,7 @@ def main():
     parser.add_argument("--trash-root", required=True)
     parser.add_argument("--transfer", required=True)
     parser.add_argument("--item", type=int)
+    parser.add_argument("--retry-failed", action="store_true")
     parser.add_argument("--revert", action="store_true")
     args = parser.parse_args()
     source = int(os.environ["IMAGE_LIBRARY_REVIEW_SOURCE_ID"])
@@ -594,7 +627,7 @@ def main():
         if args.revert:
             result = engine.revert(args.transfer, source, args.item)
         else:
-            result = engine.run(args.transfer, source, should_stop=lambda: stop, scope=scope,
+            result = engine.run(args.transfer, source, should_stop=lambda: stop, scope=scope, retry_failed=args.retry_failed,
                                 progress=lambda completed, total: print(f"已完成 [{completed} / {total}]", flush=True))
     except ValueError as error:
         print(str(error), flush=True)

@@ -401,6 +401,8 @@ class ReviewHttp:
                             int(filters.get("offset", ["0"])[0]),
                             space=space, extended_queues=v2_rating,
                         ))
+                    elif parsed.path == "/api/gallery/facets":
+                        self._json(HTTPStatus.OK, self.app.store.list_places(space, visual_rating=True, filters_only=True))
                     elif parsed.path in {"/api/albums", "/api/organization/counts", "/api/events", "/api/places"}:
                         def load_section():
                             store = self.app.store
@@ -809,6 +811,7 @@ class ReviewHttp:
                         with application.library_lock:
                             source_id, registered_scope = application.libraries.register(
                                 body.get("path"), body.get("name"), application.trash.root(),
+                                independent=body.get("independent") is True,
                             )
                             if activate:
                                 application.select_library(source_id)

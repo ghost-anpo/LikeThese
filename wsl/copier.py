@@ -33,7 +33,7 @@ except ImportError:  # pragma: no cover
 
 PLAN_SCHEMA_VERSION = 1
 SHA256_RE = re.compile(r"^[0-9a-f]{64}$")
-MAX_MANUAL_SELECTION = 200
+MAX_MANUAL_SELECTION = 10_000
 OUTPUT_ACTIONS = ("copy", "skip_identical", "conflict", "missing", "unsafe")
 
 

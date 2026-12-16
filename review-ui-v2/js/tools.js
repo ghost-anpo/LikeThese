@@ -44,30 +44,47 @@ function output() {
     samples.replaceChildren(...(plan?.sample || []).slice(0, 12).map(sample =>
       note(sample.action + ' · ' + (prefs.shield ? '路径已遮挡' : sample.relativePath))));
   };
+  const filters = line(field('主分类', category), field('整理状态', classification), field('安全分堆', band));
+  const controls = [mode, target, category, classification, band];
+  result.setAttribute('role', 'status');
   let executing = false;
   const execute = action('开始导出', async () => {
     const pending = plan;
     if (!pending?.readyCount || executing || !confirm('复制 ' + pending.readyCount + ' 项到 ' + (pending.targetDisplay || pending.target) + '？\n原文件可能含有拍摄地点等隐私信息。')) return;
     executing = true;
-    execute.disabled = true;
+    preview.disabled = execute.disabled = true;
+    for (const control of controls) control.disabled = true;
+    result.replaceChildren(note('正在复制 ' + pending.readyCount + ' 项，请勿重复提交…'));
     try {
       const done = await post('/api/output/execute', { planId: pending.planId });
       plan = null;
       result.replaceChildren(note('已复制 ' + done.copied + ' · 跳过 ' + done.skipped + ' · 被拦下 ' + done.blocked + ' · 失败 ' + done.failed));
       if (done.manifestDisplay) result.append(note('清单 · ' + done.manifestDisplay));
-    } finally { executing = false; execute.disabled = !plan?.readyCount; }
+    } catch (error) {
+      plan = null;
+      result.replaceChildren(note('导出中断，请重新预览核对已复制的文件。' + error.message));
+    } finally {
+      executing = false;
+      preview.disabled = false;
+      for (const control of controls) control.disabled = false;
+    }
   }, 'cap-btn primary');
   function invalidate() {
     cancel('output-plan');
     plan = null;
     execute.disabled = true;
     result.replaceChildren();
-    for (const control of [category, classification, band]) control.disabled = mode.value !== 'album';
+    filters.hidden = mode.value !== 'album';
+    preview.disabled = false;
   }
   const preview = action('预览', async () => {
     if (executing) return;
-    if (!target.value.trim()) return toast('请填导出位置');
     invalidate();
+    if (!target.value.trim()) {
+      target.focus();
+      return result.replaceChildren(note('请输入图库之外的目标目录。'));
+    }
+    preview.disabled = true;
     result.replaceChildren(note('正在生成预览…'));
     const body = { target: target.value.trim(), scope: "all" };
     if (mode.value === 'pattern') {
@@ -78,20 +95,31 @@ function output() {
     } else {
       Object.assign(body, { category: category.value, classification: classification.value, nsfwLevel: band.value });
     }
-    const data = await latest('output-plan', (signal) => api('/api/output/plan', { method: 'POST', body, signal }));
+    let data;
+    try {
+      data = await latest('output-plan', (signal) => api('/api/output/plan', { method: 'POST', body, signal }));
+    } catch (error) {
+      preview.disabled = false;
+      result.replaceChildren(note('预览失败。' + error.message));
+      return;
+    }
     if (!data || !active(result)) return;
+    preview.disabled = false;
     plan = data;
     execute.disabled = !data.readyCount;
     const counts = data.counts || {};
     result.replaceChildren(note('目标 · ' + (data.targetDisplay || data.target)),
       note('可复制 ' + (counts.copy || 0) + ' · 已存在 ' + (counts.skip_identical || 0) +
         ' · 冲突 ' + (counts.conflict || 0) + ' · 缺失 ' + (counts.missing || 0) + ' · 路径有问题 ' + (counts.unsafe || 0)));
+    if (mode.value === 'manual' && data.total < ids.length) {
+      result.append(note('另有 ' + (ids.length - data.total) + ' 项不在当前可导出范围内，请核对目录和分级。'));
+    }
     syncToolsPrivacy();
     result.append(samples);
   });
-  for (const control of [mode, target, category, classification, band]) control.addEventListener('input', invalidate);
+  for (const control of controls) control.addEventListener('input', invalidate);
   card.append(line(field('选择来源', mode), field('目标目录', target)),
-    line(field('主分类', category), field('整理状态', classification), field('安全分堆', band)),
+    filters,
     note('导出保留原文件中的拍摄时间、GPS 坐标等信息。隐私遮挡只影响显示。'),
     line(preview, execute), result);
   root.append(card);

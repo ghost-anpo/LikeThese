@@ -265,6 +265,12 @@ export async function refreshLibraries() {
 }
 
 export async function initLibraries() {
+  $('settings-library-add').addEventListener('click', () => {
+    $('settings-panel').querySelector('[data-close-panel]').click();
+    setOpen(true);
+    form.hidden = false;
+    form.elements.path.focus();
+  });
   trigger.addEventListener('click', () => {
     setOpen(panel.hidden);
     if (!panel.hidden && !librariesPresent) form.hidden = false;
