@@ -466,7 +466,7 @@ function confirmBatch() {
   });
 }
 
-async function undoReview() {
+export async function undoReview() {
   if (saving || loading) return;
   const last = undoStack.at(-1);
   if (!last) return toast('这次复核没有能撤回的');

@@ -5,9 +5,10 @@ import { $, button, fileName, node, ocrClue, protectedItem, run, toast } from '.
 import { galleryParams, hasFilters, resetFilters, navigate, prefs, rememberPosition, route } from './state.js';
 import { analysis, assetDate, assetSizeParts, categoryName, deviceInfo, ratingName, scoreText } from './metadata.js';
 import { spectrumParams, spectrumProgress } from './spectrum.js';
-import { invalidateFacets, syncDock, syncDockPrivacy } from './dock.js';
-import { hideOverview, inCollection, redrawOverview, initOverview, gridHit, gridStroke, refreshGridSelection, gridRanges, showGrid, resizeGrid, currentAnchor } from './overview.js';
+import { closeSources, invalidateFacets, stopPendingSearch, syncDock, syncDockPrivacy } from './dock.js';
+import { concealGridItems, gridIndex, removeGridItems, updateGridCard, hideOverview, inCollection, redrawOverview, initOverview, gridHit, gridStroke, refreshGridSelection, gridRanges, showGrid, locateGridPhoto, resizeGrid, currentAnchor } from './overview.js';
 
+import { gallerySelection } from './gallery-selection.js';
 import { displayBulk, initBulk } from './bulk.js';
 
 const pageSize = 60;
@@ -19,9 +20,12 @@ const more = $('load-more');
 const earlier = $('load-earlier');
 let start = 0;
 let saveScroll;
-const selected = new Set();
+const selection = gallerySelection();
+const { selected, targets } = selection;
 let items = [];
-let anchor;
+let scopeKey;
+let reviewSelection;
+let selectionReady = false;
 let total = null;
 let batches = 0;
 let cursor;
@@ -29,6 +33,9 @@ let busy = false;
 let retryRequired = false;
 let lastScrollTop = 0;
 const loadedShas = new Set();
+// Justified layout loads cards a page at a time. A selection needs the full
+// filtered membership, but plain browsing should not pay for a second query.
+let resultScope;
 let selectionMode = false;
 let actions;
 let restoreSequence = 0;
@@ -101,7 +108,7 @@ export function syncCanvasOverlays() {
   }
 }
 
-function card(item, virtual = false) {
+function card(item, virtual = false, images) {
   const element = button('', event => activate(item, event, element), 'photo-card');
   element.dataset.sha = item.sha256;
   element.addEventListener('keydown', event => {
@@ -123,8 +130,7 @@ function card(item, virtual = false) {
       next.focus({ preventScroll: true });
       next.scrollIntoView({ block: 'nearest', inline: 'nearest' });
       if (event.shiftKey) {
-        anchor ??= item.sha256;
-        selectItem(next.dataset.sha, { range: true });
+        selectItem(next.dataset.sha, { range: true, startKey: item.sha256 });
       }
     }
   });
@@ -139,12 +145,15 @@ function card(item, virtual = false) {
   element.setAttribute('aria-label', rowName(item, masked));
   const media = node('span', 'photo-media');
   if (!virtual) {
-    const image = node('img');
-    image.alt = '';
-    image.loading = 'lazy';
-    image.decoding = 'async';
-    image.src = thumbnail(item.sha256);
-    image.addEventListener('error', () => { image.hidden = true; media.classList.add('missing-thumb'); });
+    let image = images?.get(item.sha256);
+    if (!image) {
+      image = node('img');
+      image.alt = '';
+      image.loading = 'lazy';
+      image.decoding = 'async';
+      image.src = thumbnail(item.sha256);
+      image.addEventListener('error', () => { image.hidden = true; image.parentElement?.classList.add('missing-thumb'); });
+    }
     media.append(image);
   }
   if (element.dataset.kind === 'video') {
@@ -165,7 +174,10 @@ function card(item, virtual = false) {
     }
     media.append(strip, node('span', 'spectrum-score', '纯度 ' + Math.round(item.purityScore * 100) + '%'));
   }
-  element.append(media, node('span', 'sel-check', '✓'));
+  const check = node('span', 'sel-check', '✓');
+  check.title = '单击勾选或取消，按住左键拖动可连续选择（空格切换单张）';
+  check.setAttribute('aria-hidden', 'true');
+  element.append(media, check);
   if (grid.dataset.browse === 'list') {
     element.append(node('span', 'photo-row-name', rowName(item, masked)),
       node('span', 'photo-row-meta photo-row-date', item.takenAt?.slice(0, 10) || '日期未知'));
@@ -173,7 +185,7 @@ function card(item, virtual = false) {
   bindPhotoActions(element, item, {
     open: () => actions.openViewer(item, items, element),
     extra: event => [
-      ['多选此项', () => selectItem(item.sha256, { force: true })],
+      ...pickEntries(item.sha256),
       ...rangeEntries(event),
       ['改分类', () => actions.chooseCategory([item.sha256])],
       ['设为安全', () => actions.privacy([item.sha256], 'normal')],
@@ -254,10 +266,16 @@ function layoutCanvas({ tail } = {}) {
 
 const changedByBrush = new Set();
 let brushFrame;
-let selectionRevision = 0;
 function updateSelection(changed) {
-  selectionRevision++;
-  displayBulk(selected, selectionMode);
+  if (selectionReady) selection.project(resultScope || loadedShas, changed);
+  else targets.clear();
+  displayBulk(selected.size, targets.size, {
+    active: selectionMode || Boolean(reviewSelection), reviewing: Boolean(reviewSelection),
+    canReview: route.view === 'gallery', ready: selectionReady, paged: grid.dataset.browse === 'list',
+  });
+  syncSelectionTools();
+  if ($('viewer').open) actions.syncViewerSelection();
+  $('start-selection').setAttribute('aria-pressed', String(selectionMode));
   if (inCollection()) return refreshGridSelection(changed);
   for (const element of grid.querySelectorAll('[data-sha]')) {
     const marked = selected.has(element.dataset.sha);
@@ -267,33 +285,65 @@ function updateSelection(changed) {
   }
 }
 
-function selectItem(sha, { range = false, force = false } = {}) {
+function selectionRange() {
+  if (spectrumVisible()) return '已加载';
+  return grid.dataset.browse === 'list' ? '本页' : '全部结果';
+}
+
+function syncSelectionTools() {
+  $('start-selection').textContent = !selectionMode ? '多选' : selected.size ? '取消本次勾选' : '退出多选';
+  $('start-selection').disabled = !selectionReady || (selected.size ? !targets.size : !items.length);
+  $('select-results').textContent = '选入' + selectionRange();
+  $('select-results').disabled = !selectionReady || !items.length;
+}
+
+function canPick(sha) {
+  return wallVisible() && selectionReady && (resultScope || loadedShas).has(sha);
+}
+
+function selectItem(sha, { range = false, startKey } = {}) {
+  if (!canPick(sha)) return;
   selectionMode = true;
-  if (range) {
-    if (!loadedShas.has(anchor)) anchor = sha;
-    const start = items.findIndex(item => item.sha256 === anchor);
-    const end = items.findIndex(item => item.sha256 === sha);
-    for (let i = Math.min(start, end); i <= Math.max(start, end); i++) selected.add(items[i].sha256);
-  } else {
-    if (selected.has(sha) && !force) selected.delete(sha);
-    else selected.add(sha);
-    anchor = sha;
-  }
+  if (range) selection.extend(items, sha, startKey);
+  else selection.set(sha, !selected.has(sha));
   updateSelection(range ? undefined : [sha]);
+}
+
+export function viewerSelection(sha, toggle = false) {
+  if (!canPick(sha)) return null;
+  if (toggle) selectItem(sha);
+  return { picked: selected.has(sha), count: targets.size, total: selected.size };
+}
+
+// Build the ordered snapshot only on entry, never for every wheel event.
+export function pickedItems() {
+  if (!wallVisible() || !selectionReady || !targets.size) return [];
+  if (resultScope) return Array.from(resultScope).filter(id => targets.has(id)).map(entryStub);
+  return items.filter(item => targets.has(item.sha256));
+}
+
+function pickEntries(sha) {
+  const entries = [[selected.has(sha) ? '取消勾选' : '勾选这张', () => selectItem(sha)]];
+  if (selection.anchor && selection.anchor !== sha && loadedShas.has(selection.anchor)) {
+    entries.push(['从起点选到这里', () => selectItem(sha, { range: true })]);
+  }
+  entries.push(['设为选择起点', () => {
+    if (!selectionReady || !loadedShas.has(sha)) return;
+    selection.set(sha, true);
+    selectionMode = true;
+    updateSelection([sha]);
+    toast('已选起点，右键点终点可选中间整段');
+  }]);
+  return entries;
 }
 
 let brush;
 
-function bindMiddleSelection() {
-  function hit(event) {
-    if (inCollection()) return items[gridHit(event)]?.sha256;
-    return event.target.closest('.photo-card')?.dataset.sha;
-  }
+function bindBrushSelection() {
   function paint(sha) {
     if (!sha || selected.has(sha) === brush.add) return;
-    if (brush.add) selected.add(sha);
-    else selected.delete(sha);
-    anchor = sha;
+    selection.set(sha, brush.add);
+    brush.changed.add(sha);
     selectionMode = true;
     changedByBrush.add(sha);
     if (!brushFrame) brushFrame = requestAnimationFrame(() => {
@@ -302,64 +352,156 @@ function bindMiddleSelection() {
       changedByBrush.clear();
     });
   }
-  scroller.addEventListener('mousedown', event => {
-    if (event.button !== 1 || !wallVisible()) return;
-    const sha = hit(event);
-    if (!sha) return;
-    event.preventDefault();
-    brush = { add: !selected.has(sha), x: event.clientX, y: event.clientY };
-    paint(sha);
-  });
-  scroller.addEventListener('mousemove', event => {
-    if (!brush) return;
-    if (!(event.buttons & 4)) { brush = null; return; }
+
+  function stroke(event) {
+    const dx = event.clientX - brush.x, dy = event.clientY - brush.y;
+    if (!dx && !dy) return;
+    if (!brush.dragging) {
+      if (Math.hypot(dx, dy) < 4) return;
+      brush.dragging = true;
+      paint(brush.first);
+    }
     if (inCollection()) gridStroke(brush, event, paint);
-    else paint(hit(event));
+    else {
+      // Captured events target the scroller. Sample the actual cards under the
+      // path, including the ones between two fast moves in list/justified view.
+      const steps = Math.ceil(Math.hypot(dx, dy) / 16);
+      for (let i = 1; i <= steps; i++) {
+        const hit = document.elementFromPoint(brush.x + dx * i / steps, brush.y + dy * i / steps);
+        paint(hit?.closest('#photo-grid .photo-card')?.dataset.sha);
+      }
+    }
     brush.x = event.clientX;
     brush.y = event.clientY;
+  }
+
+  scroller.addEventListener('pointerdown', event => {
+    if (!wallVisible() || !selectionReady || event.pointerType !== 'mouse') return;
+    const middle = event.button === 1;
+    if (!middle && (event.button !== 0 || !event.target.closest('.sel-check'))) return;
+    const first = inCollection() ? items[gridHit(event)]?.sha256 : event.target.closest('.photo-card')?.dataset.sha;
+    if (!first) return;
+    event.preventDefault();
+    // The scroller survives recycling. It receives the release and subsequent
+    // click, so a drag back to the first card cannot also toggle or open it.
+    scroller.setPointerCapture(event.pointerId);
+    brush = {
+      pointer: event.pointerId, mask: middle ? 4 : 1, x: event.clientX, y: event.clientY,
+      first, add: !selected.has(first), dragging: middle, range: event.shiftKey,
+      changed: new Set(), previousMode: selectionMode, anchor: selection.anchor
+    };
+    if (middle) paint(first);
   });
-  scroller.addEventListener('auxclick', event => {
-    if (event.button === 1 && hit(event)) event.preventDefault();
+  scroller.addEventListener('pointermove', event => {
+    if (brush?.pointer !== event.pointerId) return;
+    if (!(event.buttons & brush.mask)) { brush = null; return; }
+    stroke(event);
   });
-  window.addEventListener('mouseup', event => { if (event.button === 1) brush = null; });
+  scroller.addEventListener('pointerup', event => {
+    if (brush?.pointer !== event.pointerId) return;
+    stroke(event);
+    if (!brush.dragging) selectItem(brush.first, { range: brush.range });
+    brush = null;
+  });
+  scroller.addEventListener('lostpointercapture', event => {
+    if (brush?.pointer === event.pointerId) brush = null;
+  });
   window.addEventListener('blur', () => { brush = null; });
+  document.addEventListener('keydown', event => {
+    if (!brush || event.key !== 'Escape') return;
+    event.preventDefault();
+    const { changed, add, previousMode, anchor } = brush;
+    brush = null;
+    for (const id of changed) selection.set(id, !add);
+    selection.endRange(anchor);
+    selectionMode = previousMode;
+    updateSelection(changed);
+  });
 }
 
-export function clearSelection() {
+function stopSelectionGesture() {
   brush = null;
   cancelAnimationFrame(brushFrame);
   brushFrame = 0;
   changedByBrush.clear();
+  selection.endRange();
+}
+
+function offerSelectionRestore(previous) {
+  if (!previous?.length) return;
+  const version = restoreSequence;
+  toast('已取消 ' + previous.length + ' 张的勾选', { label: '恢复选择', operation: () => {
+    if (version !== restoreSequence || !selectionReady) return toast('图库已变化，请重新选择');
+    selection.add(previous);
+    selectionMode = true;
+    updateSelection();
+  } });
+}
+
+export function clearSelection(offerRestore = false) {
+  cancel('select-all');
+  stopSelectionGesture();
   const wasSelecting = selectionMode;
+  const previous = offerRestore && selected.size ? [...selected] : null;
   selectionMode = false;
-  selected.clear();
-  anchor = '';
+  selection.reset();
   updateSelection();
+  if (reviewSelection) run(toggleSelectionReview);
+  offerSelectionRestore(previous);
   return wasSelecting;
 }
 
+async function filteredScope() {
+  const result = await latest('select-all', signal =>
+    api(url('/api/gallery', { ...galleryParams(), overview: 1 }), { signal }));
+  if (result) return new Set(result.sha256s);
+}
+
+async function selectResult(version) {
+  if (version !== restoreSequence || !selectionReady) return;
+  const expected = total;
+  selectionReady = false;
+  updateSelection();
+  try {
+    const scope = resultScope || await filteredScope();
+    if (!scope || version !== restoreSequence) return;
+    if (expected != null && scope.size !== expected) {
+      toast('结果数量已变化，请刷新后重新选择', { label: '刷新图库', operation: () => actions.refreshCurrent() });
+      return;
+    }
+    resultScope = scope;
+    selection.add(scope);
+    selectionMode = true;
+  } finally {
+    if (version === restoreSequence) {
+      selectionReady = true;
+      updateSelection();
+    }
+  }
+}
+
 function rangeEntries(event) {
-  if (!wallVisible() || !items.length) return [];
-  const ranges = inCollection() ? gridRanges(event ? gridHit(event) : -1)
-    : [['已加载', items.map(item => item.sha256)]];
+  if (!wallVisible() || !selectionReady || !items.length) return [];
   const version = restoreSequence;
-  return ranges.map(([label, ids]) => ['选中' + label + ' · ' + ids.length.toLocaleString() + ' 张', () => {
-    if (version !== restoreSequence) return;
-    if (label === '当前屏幕') ids = gridRanges()[0]?.[1] || [];
-    if (!ids.length) return;
-    selected.clear();
-    anchor = ids[0];
-    for (const sha of ids) selected.add(sha);
-    selectionMode = selected.size > 0;
+  if (!inCollection() && !spectrumVisible() && grid.dataset.browse === 'grid') {
+    const count = total == null ? '' : ' · ' + total.toLocaleString() + ' 张';
+    return [['选入全部结果' + count, () => run(() => selectResult(version))]];
+  }
+  const ranges = inCollection() ? gridRanges(event ? gridHit(event) : -1)
+    : [[selectionRange(), items.map(item => item.sha256)]];
+  return ranges.map(([label, ids]) => ['选入' + label + ' · ' + ids.length.toLocaleString() + ' 张', () => {
+    if (version !== restoreSequence || !selectionReady || !ids.length || !ids.every(id => loadedShas.has(id))) return;
+    selection.add(ids);
+    selectionMode = true;
     updateSelection();
   }]);
 }
 
 function activate(item, event, trigger) {
-  if (selectionMode || event.ctrlKey || event.metaKey || event.shiftKey) {
+  if (!item || !selectionReady) return;
+  if (event.target.closest('.sel-check') || event.ctrlKey || event.metaKey || event.shiftKey) {
     selectItem(item.sha256, { range: event.shiftKey });
   } else {
-    anchor = item.sha256;
     actions.openViewer(item, items, trigger);
   }
 }
@@ -369,28 +511,47 @@ function entryStub(sha256) {
 }
 
 // Page metadata can arrive after the order changes. Never attach it to a different picture.
-const detailPages = new Set();
+// A page can be partially cached after removals shift the following rows.
+const detailPages = new Map();
+const detailSize = 120;
+function trimDetailPages() {
+  while (detailPages.size > 8) {
+    const oldest = detailPages.keys().next().value;
+    detailPages.delete(oldest);
+    for (let i = oldest; i < Math.min(items.length, oldest + detailSize); i++) items[i] = entryStub(items[i].sha256);
+  }
+}
+
 let pendingPage;
 function loadDetails(first, end) {
-  const size = 120;
+  if (restoring) return;
+  const size = detailSize;
   let offset = Math.floor(first / size) * size;
-  while (offset < end && detailPages.has(offset)) offset += size;
+  while (offset < end) {
+    if (!detailPages.get(offset)) {
+      const visible = items.slice(Math.max(first, offset), Math.min(end, offset + size));
+      if (visible.some(item => item.stub)) break;
+    }
+    offset += size;
+  }
   if (offset >= end || pendingPage === offset) return;
   pendingPage = offset;
   const version = restoreSequence;
   run(async () => {
     try {
-      const page = await latest('grid-details', signal => query(signal, { offset, limit: size, skipTotal: 1 }));
+      const review = reviewSelection;
+      const keys = review && items.slice(offset, offset + size).map(item => item.sha256);
+      const page = await latest('grid-details', signal => review
+        ? api(url('/api/patterns/cards', { rating: route.rating }), { method: 'POST', body: { sha256s: keys }, signal })
+        : query(signal, { offset, limit: size, skipTotal: 1 }));
       if (!page || version !== restoreSequence) return;
       page.items.forEach((item, i) => {
-        if (items[offset + i]?.sha256 === item.sha256) items[offset + i] = item;
+        const pos = review ? gridIndex(item.sha256) : offset + i;
+        if (items[pos]?.sha256 === item.sha256) items[pos] = item;
       });
-      detailPages.add(offset);
-      if (detailPages.size > 8) {
-        const oldest = detailPages.values().next().value;
-        detailPages.delete(oldest);
-        for (let i = oldest; i < Math.min(items.length, oldest + size); i++) items[i] = entryStub(items[i].sha256);
-      }
+      detailPages.delete(offset);
+      detailPages.set(offset, true);
+      trimDetailPages();
       redrawOverview();
     } finally {
       if (version === restoreSequence && pendingPage === offset) pendingPage = undefined;
@@ -409,6 +570,7 @@ function updateChrome() {
     return;
   }
   syncDock(total);
+  syncSelectionTools();
   $('crumb-pill').hidden = !(route.title || route.period || route.focus);
   $('crumb-label').textContent = route.title ? (route.person ? '人物 · ' : '相册 · ') + entryTitle()
     : route.focus ? '定位图片' : route.period === 'unknown' ? '日期未知' : route.period.split(':').at(-1);
@@ -456,7 +618,7 @@ function nextPage(result, previous) {
   return null;
 }
 
-function appendBatch(result, previous = cursor) {
+function appendBatch(result, previous = cursor, images) {
   const newItems = [];
   for (const item of result.items || []) {
     if (loadedShas.has(item.sha256)) continue;
@@ -464,7 +626,7 @@ function appendBatch(result, previous = cursor) {
     newItems.push(item);
   }
   items.push(...newItems);
-  grid.append(...newItems.map(item => card(item)));
+  grid.append(...newItems.map(item => card(item, false, images)));
   total = result.total ?? total ?? 0;
   cursor = newItems.length ? nextPage(result, previous) : null;
   batches++;
@@ -513,7 +675,7 @@ function showMore() {
 }
 
 function persistPosition() {
-  if (!restoring && !inCollection()) rememberPosition(scroller.scrollTop, batches, start);
+  if (!reviewSelection && !restoring && !inCollection()) rememberPosition(scroller.scrollTop, batches, start);
 }
 
 function fillGrid() {
@@ -607,20 +769,27 @@ async function loadMore() {
   }
 }
 
-export function leaveCanvas({ keepSelection = false } = {}) {
+export function leaveCanvas({ keepSelection = false, keepFrame = false } = {}) {
   clearTimeout(saveScroll);
   earlier.hidden = true;
   ++restoreSequence;
-  hideOverview();
+  if (!keepFrame) hideOverview();
   cancel('grid-details');
   cancel('linked-photo');
   cancel('selection-scope');
+  cancel('select-all');
+  resultScope = null;
   detailPages.clear();
   pendingPage = undefined;
   restoring = false;
   cancel('canvas');
   cancel('canvas-more');
-  if (!keepSelection) clearSelection();
+  selectionReady = false;
+  stopSelectionGesture();
+  if (!keepSelection) {
+    reviewSelection = null;
+    clearSelection();
+  } else updateSelection();
   closeContextMenu();
 }
 
@@ -630,50 +799,147 @@ export async function refreshScannedFiles(done) {
     if (done) toast('扫描结束', { label: '刷新图库', operation: () => actions.refreshCurrent() });
     return;
   }
-  await loadCanvas({ gridAnchor: currentAnchor() });
+  await refreshCanvas();
 }
 
-export async function refreshCanvasRatings() {
-  invalidateFacets();
-  const previous = [...selected];
-  const previousAnchor = anchor;
-  const version = restoreSequence + 1;
-  const loading = loadCanvas(history.state || {});
-  const revision = selectionRevision;
-  await loading;
-  if (restoreSequence !== version || revision !== selectionRevision || !previous.length) return;
-  // Only paged layouts can have a selection outside the loaded cards.
-  let eligible = loadedShas;
-  if (route.view === 'gallery' && !inCollection() && route.browse !== 'timeline' &&
-      previous.some(sha => !loadedShas.has(sha))) {
-    const scope = await latest('selection-scope', signal =>
-      api(url('/api/gallery', { ...galleryParams(), overview: 1 }), { signal }));
-    if (!scope || restoreSequence !== version || revision !== selectionRevision) return;
-    eligible = new Set(scope.sha256s);
+// Hold back just the affected photos until the server supplies the new visibility.
+export function concealCanvasItems(ids) {
+  const affected = new Set(ids);
+  closeContextMenu();
+  if (inCollection()) return concealGridItems(affected);
+  for (const item of items) {
+    if (affected.has(item.sha256)) item.visualRating = 'private';
   }
-  for (const sha of previous) if (eligible.has(sha)) selected.add(sha);
-  if (eligible.has(previousAnchor)) anchor = previousAnchor;
-  selectionMode = selected.size > 0;
+  for (const element of grid.querySelectorAll('[data-sha]')) {
+    if (affected.has(element.dataset.sha)) {
+      element.inert = true;
+      element.style.visibility = 'hidden';
+    }
+  }
+}
+
+// Apply confirmed writes to the current order only when membership is predictable.
+function applyGridChange({ ids, tag, category, removed }) {
+  if (!inCollection() || restoring || busy || route.view !== 'gallery' || route.q || route.judgment ||
+      route.album || route.collection || route.person || route.event || route.placeAlbum ||
+      route.pattern || route.patternAlbum || route.withinPattern || route.excludePattern ||
+      route.corrections || route.focus) return false;
+  const safe = tag === 'normal';
+  if (!removed) {
+    if (!ids || !ids.every(sha => loadedShas.has(sha))) return false;
+    if (category) {
+      if (route.type) return false;
+    } else {
+      if (!safe && tag !== 'nsfw' && tag !== 'private_self') return false;
+      const leavesScope = safe ? route.rating === 'private' : ['safe', 'mild'].includes(route.rating);
+      if (leavesScope) removed = ids;
+      // An unloaded card has no separate OCR flag. Never unmask it by guessing.
+      else if (safe && ids.some(sha => items[gridIndex(sha)].stub)) return false;
+    }
+  }
+  cancel('grid-details');
+  pendingPage = undefined;
+  if (!removed) {
+    for (const sha of ids) {
+      const i = gridIndex(sha);
+      const item = items[i];
+      if (category) {
+        if (!item.stub) items[i] = { ...item, organization: { ...item.organization, category, status: 'done', basis: 'manual' } };
+      } else {
+        items[i] = { ...item, manualPrivacy: tag, visualRating: safe ? 'safe' : 'private' };
+        updateGridCard(i, items[i]);
+      }
+    }
+    redrawOverview();
+    return true;
+  }
+  const gone = new Set(removed);
+  for (const sha of gone) loadedShas.delete(sha);
+  items = items.filter(item => !gone.has(item.sha256));
+  total = items.length;
+  detailPages.clear();
+  for (let i = 0; i < total; i++) {
+    if (!items[i].stub) detailPages.set(i - i % detailSize, false);
+  }
+  removeGridItems(gone);
+  invalidateFacets();
+  forgetRemoved(gone);
+  updateSelection();
+  updateChrome();
+  if (!total) {
+    if (reviewSelection) setStatus('这批照片已全部移出，可返回原位');
+    else showEmpty();
+  }
+  return true;
+}
+
+function forgetRemoved(keys) {
+  selection.drop(keys);
+  if (reviewSelection) for (const key of keys) reviewSelection.keys.delete(key);
+  selectionMode = Boolean(selected.size);
+}
+
+export async function refreshCanvas({ keepFrame = true, change } = {}) {
+  if (change && applyGridChange(change)) return;
+  invalidateFacets();
+  if (change?.removed) forgetRemoved(change.removed);
+  const version = restoreSequence + 1;
+  await renderCanvas({ scroll: scroller.scrollTop, gridAnchor: currentAnchor(), batches, start }, true, keepFrame);
+  if (version !== restoreSequence || !selectionReady || !selected.size || reviewSelection) return;
+  // A write, rescan or undo can invalidate picks outside the filter. Recheck only
+  // those missing here, against the library's rating boundary, never the filter.
+  const missing = [...selected].filter(id => !(resultScope || loadedShas).has(id));
+  if (!missing.length) return;
+  if (route.view === 'gallery') {
+    const scope = await latest('selection-scope', signal =>
+      api(url('/api/gallery', { rating: route.rating, classification: 'all', overview: 1 }), { signal }));
+    if (!scope || version !== restoreSequence) return;
+    const eligible = new Set(scope.sha256s);
+    forgetRemoved(missing.filter(id => !eligible.has(id)));
+  } else forgetRemoved(missing);
   updateSelection();
 }
 
-// Only a layout change inside the same gallery can carry off-page IDs.
+export function returnFromSelection() {
+  if (!reviewSelection) return false;
+  run(toggleSelectionReview);
+  return true;
+}
+
+async function toggleSelectionReview() {
+  if (reviewSelection) {
+    const position = reviewSelection.position;
+    reviewSelection = null;
+    return renderCanvas(position, true);
+  }
+  if (route.view !== 'gallery' || !selected.size || !selectionReady) return;
+  stopPendingSearch();
+  closeSources();
+  reviewSelection = {
+    keys: new Set(selected),
+    position: { scroll: scroller.scrollTop, gridAnchor: currentAnchor(), batches, start }
+  };
+  await renderCanvas({}, true);
+}
+
 export function changeGridLayout(position = history.state || {}) {
   return renderCanvas(position, true);
 }
 
 export function loadCanvas(position = {}) {
-  return renderCanvas(position, false);
+  // Keep choices across sorting, filtering and paging, never across access boundaries.
+  const query = new URLSearchParams(location.search);
+  const next = route.view === 'gallery' ? JSON.stringify([
+    query.get('library'), query.get('sub'), route.rating, route.album, route.collection,
+    route.person, route.event, route.placeAlbum, route.pattern, route.withinPattern, route.excludePattern,
+  ]) : null;
+  const keep = next && next === scopeKey;
+  scopeKey = next;
+  reviewSelection = null;
+  return renderCanvas(position, keep);
 }
 
-async function renderCanvas(position, keepSelection) {
-  leaveCanvas({ keepSelection });
-  const version = restoreSequence;
-  restoring = true;
-  busy = false;
-  retryRequired = false;
-  more.disabled = false;
-  more.hidden = true;
+function resetCards() {
   grid.replaceChildren();
   grid.classList.remove("justified-grid");
   items = [];
@@ -682,9 +948,23 @@ async function renderCanvas(position, keepSelection) {
   batches = 0;
   cursor = null;
   $('canvas-pages').hidden = true;
-  updateChrome();
-  setStatus();
-  if (!position.scroll && (route.collection || route.album || route.placeAlbum || route.event || route.person || route.pattern)) {
+}
+
+async function renderCanvas(position, keepSelection, keepFrame = false) {
+  leaveCanvas({ keepSelection, keepFrame });
+  const version = restoreSequence;
+  restoring = true;
+  busy = false;
+  retryRequired = false;
+  more.disabled = false;
+  more.hidden = true;
+  if (!keepFrame) {
+    resetCards();
+    updateChrome();
+    setStatus();
+  }
+  if (!keepFrame && !position.scroll &&
+      (route.collection || route.album || route.placeAlbum || route.event || route.person || route.pattern)) {
     scroller.scrollTop = 0;
     setStatus(route.title ? '正在打开「' + route.title + '」…' : '正在加载图片…');
     const preview = node('span', 'album-row');
@@ -692,27 +972,31 @@ async function renderCanvas(position, keepSelection) {
     preview.append(...Array.from({ length: 18 }, () => node('span', 'album-tile album-pending')));
     $('canvas-status').append(preview);
   }
-  const browse = spectrumVisible() ? 'grid' : route.browse;
+  const browse = spectrumVisible() || reviewSelection ? 'grid' : route.browse;
   if (spectrumVisible()) spectrumProgress();
   grid.dataset.browse = browse;
   grid.hidden = false;
   start = browse === 'grid' && !spectrumVisible() ? position.start || 0 : 0;
   try {
-    if (browse === 'grid' && !spectrumVisible() && (!prefs.justified || prefs.fit === 'cover' || position.gridAnchor?.zoom)) {
+    if (browse === 'grid' && !spectrumVisible() && (reviewSelection || !prefs.justified || prefs.fit === 'cover' || position.gridAnchor?.zoom)) {
       grid.hidden = true;
-      const shas = await showGrid(position);
+      const shas = await showGrid(position, reviewSelection?.keys);
       if (!shas || version !== restoreSequence) return;
+      if (keepFrame) resetCards();
       items = shas.map(entryStub);
       for (const sha of shas) loadedShas.add(sha);
       total = shas.length;
-      if (keepSelection && selectionMode) {
-        for (const sha of selected) if (!loadedShas.has(sha)) selected.delete(sha);
-        if (!loadedShas.has(anchor)) anchor = '';
-        selectionMode = selected.size > 0;
-        updateSelection();
+      if (reviewSelection) {
+        const unavailable = [...reviewSelection.keys].filter(id => !loadedShas.has(id));
+        if (unavailable.length) forgetRemoved(unavailable);
+        if (unavailable.length) toast('部分照片已移出当前可见范围');
       }
+      selectionReady = true;
+      updateSelection();
       updateChrome();
-      if (total) setStatus(); else showEmpty();
+      if (total) setStatus();
+      else if (reviewSelection) setStatus('已选照片已不可用，可返回原位');
+      else showEmpty();
       locationRequest = '';
       return;
     }
@@ -742,15 +1026,32 @@ async function renderCanvas(position, keepSelection) {
       return pages;
     });
     if (!result || version !== restoreSequence) return;
+    if (browse === 'grid' && !spectrumVisible() && selected.size) {
+      const scope = await filteredScope();
+      if (version !== restoreSequence) return;
+      resultScope = scope;
+    }
+    const images = new Map();
+    if (keepFrame) {
+      position.scroll = scroller.scrollTop;
+      for (const image of grid.querySelectorAll('.photo-media img')) {
+        if (image.naturalWidth) images.set(image.closest('[data-sha]').dataset.sha, image);
+      }
+      resetCards();
+    }
     setStatus();
-    if (browse === 'timeline') renderTimeline(result);
+    selectionReady = true;
+    if (browse === 'timeline') {
+      renderTimeline(result);
+      updateSelection();
+    }
     else {
       if (result.focusItem) {
         loadedShas.add(result.focusItem.sha256);
         items.push(result.focusItem);
-        grid.append(card(result.focusItem));
+        grid.append(card(result.focusItem, false, images));
       }
-      for (const page of result) appendBatch(page);
+      for (const page of result) appendBatch(page, cursor, images);
       if (spectrumVisible()) spectrumProgress(result[0]);
       if (browse === 'list') {
         $('canvas-pages').hidden = total <= pageSize;
@@ -782,8 +1083,10 @@ async function renderCanvas(position, keepSelection) {
     }
   } catch (error) {
     if (version === restoreSequence) {
+      selectionReady = false;
+      updateSelection();
       setStatus(error.message);
-      $('canvas-status').append(button('重试', () => run(() => loadCanvas(position)), 'cap-btn'));
+      $('canvas-status').append(button('重试', () => run(() => renderCanvas(position, true)), 'cap-btn'));
     }
   } finally {
     if (version === restoreSequence) {
@@ -811,6 +1114,25 @@ export async function openLinkedPhoto(sha) {
   }
 }
 
+// The viewer's position button stays in the current filter, layout and zoom.
+// A justified grid may need a different window of cards for a reviewed pick.
+export async function showInGallery(sha) {
+  if (!canPick(sha)) return;
+  if (inCollection()) return locateGridPhoto(sha);
+  if (!loadedShas.has(sha) && resultScope) {
+    const offset = Array.from(resultScope).indexOf(sha);
+    const version = restoreSequence + 1;
+    await changeGridLayout({ start: Math.max(0, offset - pageSize), gridAnchor: { sha }, batches: 3 });
+    if (version !== restoreSequence || $('viewer').open) return;
+  }
+  const target = grid.querySelector('[data-sha="' + CSS.escape(sha) + '"]');
+  if (!target) return toast('当前范围内找不到这张照片');
+  target.scrollIntoView({ block: 'center' });
+  target.focus({ preventScroll: true });
+  target.classList.add('flash');
+  target.addEventListener('animationend', () => target.classList.remove('flash'), { once: true });
+}
+
 export function locateItem(entry) {
   locationRequest = entry.sha256;
   navigate({ view: 'gallery', rating: entry.rating, focus: entry.sha256 }, { clean: true });
@@ -833,9 +1155,27 @@ export function syncCanvasPrivacy() {
 
 export function initCanvas(handlers) {
   actions = handlers;
-  bindMiddleSelection();
+  $('start-selection').addEventListener('click', () => {
+    if (route.view !== 'gallery' || !selectionReady || busy || !items.length) return;
+    if (selectionMode) {
+      if (!selected.size) return clearSelection();
+      const previous = [...targets];
+      selection.drop(previous);
+      updateSelection();
+      offerSelectionRestore(previous);
+      return;
+    }
+    selectionMode = true;
+    updateSelection();
+  });
+  $('select-results').addEventListener('click', () => {
+    if (route.view !== 'gallery' || busy || !items.length) return;
+    rangeEntries().at(-1)?.[1]();
+  });
+  $('bulk-review').onclick = () => run(toggleSelectionReview);
+  bindBrushSelection();
   initOverview({
-    selected, selecting: () => selectionMode, loadDetails,
+    selected, selecting: () => selectionMode, reviewing: () => Boolean(reviewSelection), loadDetails,
     activate: (index, event, trigger) => activate(items[index], event, trigger),
     detail: i => items[i]?.stub ? null : items[i],
     card: item => card(item, true),
@@ -875,7 +1215,7 @@ export function initCanvas(handlers) {
     const item = items[index];
     return [
       ...(item ? [
-        ['多选此项', () => selectItem(item.sha256, { force: true })],
+        ...pickEntries(item.sha256),
         ['打开详情', () => actions.openViewer(item, items, event.target)]
       ] : []),
       ...rangeEntries(event),
@@ -884,10 +1224,5 @@ export function initCanvas(handlers) {
       ['打开设置', actions.openSettings]
     ];
   });
-  initBulk(actions, selected, clearSelection, rangeEntries, () => {
-    const picked = items.filter(item => selected.has(item.sha256));
-    if (picked.length === selected.size) return picked;
-    const visible = new Map(picked.map(item => [item.sha256, item]));
-    return [...selected].map(sha => visible.get(sha) || entryStub(sha));
-  });
+  initBulk(actions, targets, clearSelection, rangeEntries, pickedItems);
 }

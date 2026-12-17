@@ -3,11 +3,12 @@ import { initBackground, watchOrganizer } from './background.js';
 import { initPlugins } from './plugins.js';
 import { api, cancel, latest, url } from './api.js';
 import { initLobby, leaveLobby, loadLobby, prepareLobby, syncLobbyPrivacy } from './albums.js';
-import { changeGridLayout, clearSelection, initCanvas, leaveCanvas, loadCanvas, locateItem, openLinkedPhoto, refreshCanvasRatings, refreshScannedFiles, scheduleCanvasLayout, setCanvasNote, syncCanvasOverlays, syncCanvasPrivacy } from './canvas.js';
+import { changeGridLayout, clearSelection, returnFromSelection, viewerSelection, pickedItems, showInGallery, initCanvas, leaveCanvas, loadCanvas, locateItem, openLinkedPhoto, concealCanvasItems, refreshCanvas, refreshScannedFiles, scheduleCanvasLayout, setCanvasNote, syncCanvasOverlays, syncCanvasPrivacy } from './canvas.js';
 import { $, button, run, toast, toggle } from './dom.js';
-import { closeDock, focusSearch, initDock, stopPendingSearch } from './dock.js';
-import { applyPreferences, closePanels, initPanels, loadHistory, openSettings, syncHistoryPrivacy, undoHistory } from './panels.js';
-import { initReview, leaveReview, loadReview, reviewShortcut, syncReviewPrivacy } from './review.js';
+import { closeDock, closeSources, focusSearch, initDock, stopPendingSearch } from './dock.js';
+import { beginAction, undoButton, undoLast } from './undo.js';
+import { applyPreferences, closePanels, initPanels, loadHistory, openSettings, syncHistoryPrivacy } from './panels.js';
+import { initReview, leaveReview, loadReview, undoReview, reviewShortcut, syncReviewPrivacy } from './review.js';
 import { canLoadTools, initTools, leaveTools, loadTools, loadToolsConfig, stageToolItems, syncToolsPrivacy } from './tools.js';
 import { initLibraries, refreshLibraries, watchFolderScan } from './libraries.js';
 import { assetChanges, maintainAssets } from './trash.js';
@@ -15,7 +16,7 @@ import { initPatterns, leavePatterns, loadPatterns } from './patterns.js';
 import { openTransfer, transferChanges } from './transfers.js';
 import { initSpectrum, syncSpectrumRoute } from './spectrum.js';
 import { changes, cycleOverlay, initState, navigate, prefs, ratings, route, setPreference } from './state.js';
-import { compareViewer, initViewer, openViewer, recloakViewer, refreshViewer, syncViewerDetails, viewerOpen, viewerShortcut } from './viewer.js';
+import { compareViewer, initViewer, openViewer, recloakViewer, refreshViewer, syncViewerDetails, syncViewerSelection, updateViewerAfterTrash, viewerOpen, viewerShortcut } from './viewer.js';
 
 let categories = [];
 let wdModelKey = "";
@@ -38,7 +39,7 @@ async function renderRoute(position = {}) {
   if (prefs.sidebar >= 112 && ((canLoadTools(route.view) && route.view !== 'tasks') || route.view === 'review')) $('maintenance-nav').open = true;
   if (!canLoadTools(route.view)) leaveTools();
   $('float-dock').hidden = route.view !== 'gallery';
-  if (route.view !== 'gallery') closeDock();
+  if (route.view !== 'gallery') closeSources();
   $('lobby-view').hidden = route.view !== 'albums';
   $('people-view').hidden = route.view !== 'people';
   toggle('.nav-item[data-view]', 'view', route.view);
@@ -66,41 +67,83 @@ async function renderRoute(position = {}) {
   }
 }
 
-async function refreshCurrent() {
-  const position = history.state || {};
-  if (viewerOpen()) {
-    await refreshViewer({ recloak: true });
+async function refreshCurrent(change) {
+  await Promise.all([
+    viewerOpen() && refreshViewer({ recloak: true }),
+    canvasVisible() ? refreshCanvas({ change }) : renderRoute(history.state || {}),
+  ]);
+}
+
+async function revertEdits(scope, entries, label) {
+  if (mutating) throw new Error('正在更新，请稍后撤回');
+  mutating = true;
+  let reverted = 0;
+  const count = entries.length;
+  try {
+    if (scope === 'privacy') {
+      if (canvasVisible()) concealCanvasItems(entries.map(row => row.sha256));
+      if (viewerOpen()) {
+        $('viewer-media').replaceChildren();
+        $('viewer-sidebar').replaceChildren();
+      }
+    }
+    while (entries.length) {
+      const batch = entries.slice(-100);
+      const result = await api('/api/undo', { method: 'POST', body: { scope, entries: batch } });
+      reverted += result.reverted;
+      entries.splice(-batch.length);
+    }
+    toast('已撤回「' + label + '」' + reverted + ' 张' + (count > reverted ? '，另有 ' + (count - reverted) + ' 张记录已变化' : ''));
+  } catch (error) {
+    throw new Error('已确认撤回 ' + reverted + ' 张，还有 ' + entries.length + ' 张待核实。' + error.message);
+  } finally {
+    mutating = false;
+    await Promise.all([refreshCurrent(), loadHistory()]);
   }
-  await renderRoute(position);
 }
 
 async function modify(path, ids, payload) {
   if (mutating || !ids.length) return;
   mutating = true;
-  let changed = 0;
+  const scope = location.search;
+  const kind = payload.category ? 'organization' : 'privacy';
+  const label = payload.category ? '改分类' : payload.tag === 'normal' ? '设为安全' : payload.tag === 'nsfw' ? '设为私密' : '修改隐私';
+  const action = beginAction('正在' + label);
+  const entries = [];
+  let attempted = 0;
   try {
     for (let offset = 0; offset < ids.length; offset += 100) {
-      const result = await api(path, {
-        method: 'POST', body: { sha256s: ids.slice(offset, offset + 100), ...payload }
-      });
-      changed += result.updated || 0;
+      const sha256s = ids.slice(offset, offset + 100);
+      attempted += sha256s.length;
+      const result = await api(path, { method: 'POST', body: { sha256s, ...payload } });
+      for (const sha256 of sha256s) entries.push({ sha256, historyId: result.historyIds[sha256] });
     }
-    toast(changed + ' 张已更新');
+    action.undo = () => revertEdits(kind, entries, label);
+    toast(label + ' · ' + entries.length + ' 张', undoButton(action));
+  } catch (error) {
+    const rejected = error.status >= 400 && error.status < 500;
+    const summary = '已完成 ' + entries.length + ' 张 · ' + (rejected ? '被拒绝 ' : '待核实 ') +
+      (attempted - entries.length) + ' 张 · 未提交 ' + (ids.length - attempted) + ' 张';
+    action.label = summary + '，请核对操作历史';
+    if (entries.length && rejected) action.undo = () => revertEdits(kind, entries, label);
+    toast(summary + '。' + error.message, action.undo ? undoButton(action) :
+      { label: '查看历史', operation: () => { if ($('history-panel').inert) $('open-history').click(); } });
   } finally {
     mutating = false;
-    if (changed) await Promise.all([refreshCurrent(), loadHistory()]);
+    const change = entries.length === ids.length && scope === location.search ? { ids, ...payload } : null;
+    await Promise.all([refreshCurrent(change), loadHistory()]);
   }
 }
 
 function privacy(ids, tag) {
+  if (mutating || !ids.length) return;
+  if (canvasVisible() && tag !== 'normal') concealCanvasItems(ids);
   // Remove any full-resolution media until the confirmed privacy state arrives.
   if (viewerOpen() && !mutating) {
     $('viewer-media').replaceChildren();
     $('viewer-sidebar').replaceChildren();
   }
-  return modify('/api/privacy-decisions', ids, { tag }).finally(() => {
-    if (viewerOpen() && !mutating) recloakViewer();
-  });
+  return modify('/api/privacy-decisions', ids, { tag });
 }
 
 function chooseCategory(ids, side) {
@@ -146,12 +189,18 @@ function compare(items) {
 
 initState();
 initViewer({
+  viewerSelection, pickedItems, showInGallery,
+  refreshAfterEditor(sha) {
+    if (canvasVisible()) concealCanvasItems([sha]);
+    run(refreshCurrent);
+  },
   categories: () => categories, modelKey: () => wdModelKey, chooseCategory, privacy, noteChanged: setCanvasNote,
   trash: (ids, side) => maintainAssets('move', ids, side),
   classify: (sha, category) => modify('/api/organization/decisions', [sha], { action: 'categorize_complete', category })
 });
 initPanels({
   categoryLabel, locate: locateItem, afterUndo: refreshCurrent,
+  beforePrivacyUndo: sha => { if (canvasVisible()) concealCanvasItems([sha]); },
   rating: (rating) => {
     if (rating === route.rating) return;
     stopPendingSearch();
@@ -168,8 +217,9 @@ initLobby();
 initReview({ categories: () => categories, refreshHistory: () => run(loadHistory) });
 initTools({ categories: () => categories, compare, openViewer });
 initBackground();
-initPlugins(refreshCurrent);
-initCanvas({ openViewer, privacy, chooseCategory, similar, compare, stageToolItems, cycleOverlay, refreshCurrent, openSettings, openTransfer });
+initPlugins(capability => capability === 'rating' && canvasVisible() && !viewerOpen()
+  ? refreshCanvas({ keepFrame: false }) : refreshCurrent());
+initCanvas({ openViewer, syncViewerSelection, privacy, chooseCategory, similar, compare, stageToolItems, cycleOverlay, refreshCurrent, openSettings, openTransfer });
 applyPreferences();
 
 document.querySelectorAll('.nav-item[data-view]').forEach((control) => control.addEventListener('click', () => {
@@ -223,7 +273,7 @@ document.addEventListener('keydown', (event) => {
   const editing = Boolean(event.target.closest('input, select, textarea, [contenteditable="true"]'));
   if (!editing && !event.shiftKey && (event.ctrlKey || event.metaKey) && event.key.toLowerCase() === 'z') {
     event.preventDefault();
-    if (!event.repeat) run(undoHistory);
+    if (!event.repeat) run(route.view === 'review' && !viewerOpen() ? undoReview : () => undoLast());
     return;
   }
   if (viewerOpen()) {
@@ -247,16 +297,20 @@ document.addEventListener('keydown', (event) => {
       return;
     }
     if (!$('library-panel').hidden || closePanels()) return;
-    if ($('float-trigger').getAttribute('aria-expanded') !== 'true') clearSelection();
-    closeDock();
+    if (event.repeat || returnFromSelection()) return;
+    if (!closeDock()) clearSelection(true);
     $('search-input').blur();
   }
 });
 
-function refreshAfterAssetChange() {
-  if (viewerOpen()) $('viewer').close();
-  clearSelection();
-  run(() => Promise.all([refreshCurrent(), loadHistory(), refreshLibraries()]));
+function refreshAfterAssetChange({ detail }) {
+  if (detail?.sha) updateViewerAfterTrash(detail.sha, detail.restored);
+  else if (viewerOpen()) $('viewer').close();
+  const removed = detail?.removed || (detail?.sha && !detail.restored ? [detail.sha] : null);
+  run(() => Promise.all([
+    canvasVisible() ? refreshCanvas({ change: removed && { removed } }) : renderRoute(history.state || {}),
+    loadHistory(), refreshLibraries(),
+  ]));
 }
 assetChanges.addEventListener('changed', refreshAfterAssetChange);
 transferChanges.addEventListener('changed', refreshAfterAssetChange);
@@ -267,7 +321,7 @@ run(async () => {
   await watchFolderScan(refreshScannedFiles);
   await watchOrganizer(async () => {
     if (viewerOpen()) await refreshViewer();
-    if (canvasVisible()) await refreshCanvasRatings();
+    if (canvasVisible()) await refreshCanvas();
     else if (!canLoadTools(route.view)) await renderRoute(history.state || {});
   });
 });

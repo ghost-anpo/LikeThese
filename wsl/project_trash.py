@@ -3,6 +3,7 @@
 from contextlib import closing
 import ctypes
 import errno
+import hashlib
 import os
 from pathlib import Path
 import re
@@ -13,6 +14,16 @@ import uuid
 
 import catalog
 from library_registry import local_path, overlaps
+
+
+def _empty_snapshot(rows):
+    # Both queries use descending IDs. Bind confirmation to the actual moves,
+    # including their batch, even when the number of files hasn't changed.
+    digest = hashlib.sha256()
+    for row in rows:
+        if row["state"] == "trashed":
+            digest.update(f"{row['id']}:{row['batchId']}\n".encode())
+    return digest.hexdigest()
 
 
 def selected_hashes(body, *, limit=1000):
@@ -126,9 +137,9 @@ class ProjectTrash:
                 ORDER BY id DESC
             """, (source_id,)).fetchall()
             return dict(path=str(self.root(db)), totalBytes=sum(row["sizeBytes"] for row in rows),
-                        items=[dict(row) for row in rows])
+                        items=[dict(row) for row in rows], emptySnapshot=_empty_snapshot(rows))
 
-    def move(self, source_id, shas, reason, *, allow_trashed=False, batch=None, scope=""):
+    def move(self, source_id, shas, reason, *, allow_trashed=False, batch=None, scope="", expected_files=None, expected_paths=None):
         if batch is not None:
             with closing(self.store.connect()) as db:
                 if db.execute("SELECT 1 FROM trash_items WHERE source_id=? AND batch_id=?",
@@ -149,6 +160,8 @@ class ProjectTrash:
                 """, (source_id, *shas)).fetchall()
                 if scope:
                     rows = [row for row in rows if row["relative_path"].startswith(scope + "/")]
+                if expected_paths is not None and {(row["sha256"], row["relative_path"]) for row in rows} != expected_paths:
+                    raise ValueError("来源文件列表已变化，已保留来源，请重新预览")
                 missing = set(shas) - {row["sha256"] for row in rows}
                 if missing and allow_trashed:
                     missing.difference_update(sha for (sha,) in db.execute(
@@ -156,6 +169,9 @@ class ProjectTrash:
                     ))
                 if missing:
                     raise ValueError("所选内容没有可移入的活跃文件")
+                # Check the actual file count in the same transaction that records the move.
+                if expected_files is not None and len(rows) != expected_files:
+                    return {"confirmFiles": len(rows)}
                 entries = []
                 for row in rows:
                     original = checked_path(source, row["relative_path"])
@@ -173,24 +189,28 @@ class ProjectTrash:
                 """, entries)
             return self._finish(db, source_id, "moving", batch=batch)
 
-    def change(self, source_id, ids, action, *, all_items=False):
-        if type(all_items) is not bool or (not all_items and (
-            not isinstance(ids, list) or not ids or len(ids) > 1000 or
-            any(type(item) is not int or item < 1 for item in ids)
-        )):
-            raise ValueError("请选择有效的回收站条目")
-        ids = list(dict.fromkeys(ids or []))
-        selector = "" if all_items else f"AND id IN ({','.join('?' for _ in ids)})"
-        params = (source_id, *([] if all_items else ids))
+    def change(self, source_id, ids, action, *, empty_snapshot=None):
         with closing(self.store.connect()) as db:
             with db:
                 db.execute("BEGIN IMMEDIATE")
-                rows = db.execute(
-                    f"SELECT id, state FROM trash_items WHERE source_id=? {selector} "
-                    "AND state NOT IN ('restored','emptied')", params,
-                ).fetchall()
-                if not all_items and len(rows) != len(ids):
-                    raise ValueError("回收站条目不存在")
+                if action == "emptying" and empty_snapshot is not None:
+                    rows = db.execute("""
+                        SELECT id, batch_id AS batchId, state FROM trash_items
+                        WHERE source_id=? AND state='trashed' ORDER BY id DESC
+                    """, (source_id,)).fetchall()
+                    if _empty_snapshot(rows) != empty_snapshot:
+                        raise ValueError("回收站内容已变化，未删除文件。请重新核对。")
+                else:
+                    if (not isinstance(ids, list) or not ids or len(ids) > 1000 or
+                            any(type(item) is not int or item < 1 for item in ids)):
+                        raise ValueError("请选择有效的回收站条目")
+                    ids = list(dict.fromkeys(ids))
+                    rows = db.execute(
+                        f"SELECT id, state FROM trash_items WHERE source_id=? AND id IN ({','.join('?' for _ in ids)}) "
+                        "AND state NOT IN ('restored','emptied')", (source_id, *ids),
+                    ).fetchall()
+                    if len(rows) != len(ids):
+                        raise ValueError("回收站条目不存在")
                 if any(row["state"] not in ("trashed", action) for row in rows):
                     raise ValueError("所选条目有待完成的操作，请先重试")
                 ids = [row["id"] for row in rows]
@@ -217,7 +237,7 @@ class ProjectTrash:
             SELECT * FROM trash_items WHERE source_id=? AND state=? ORDER BY id
         """, (source_id, operation)).fetchall()
         selected = set(ids or [])
-        done, errors = 0, []
+        completed, errors = [], []
         for row in rows:
             if (batch and row["batch_id"] != batch) or (ids is not None and row["id"] not in selected):
                 continue
@@ -227,12 +247,15 @@ class ProjectTrash:
                     if db.execute("SELECT state FROM trash_items WHERE id=?", (row["id"],)).fetchone()[0] != operation:
                         continue
                     self._complete_item(db, row, operation, recovering=recovering or bool(row["error"]))
-                done += 1
+                completed.append(row["id"])
             except (OSError, ValueError, sqlite3.Error) as error:
                 with db:
                     db.execute("UPDATE trash_items SET error=? WHERE id=?", (str(error), row["id"]))
                 errors.append({"id": row["id"], "error": str(error)})
-        return {"updated": done, "errors": errors}
+        result = {"updated": len(completed), "errors": errors}
+        if operation == "moving":
+            result["trashIds"] = completed
+        return result
 
     def _complete_item(self, db, row, operation, *, recovering):
         root = Path(row["source_root"])

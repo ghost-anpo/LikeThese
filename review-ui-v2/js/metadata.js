@@ -162,7 +162,7 @@ export function photographyDetails(item, tags = {}) {
         ? '1/' + Math.round(1 / seconds) + 's' : rounded(seconds, 2) + 's'),
       iso > 0 && 'ISO ' + Math.round(iso)].filter(Boolean).join(' · '),
     fields: [
-      ['相机 / 设备', model], ['来源应用', meta.source_app || item.sourceApp],
+      ['相机 / 设备', model],
       ['设备来源', meta.apple_device_hint, 'private-metadata'], ['入库时间', meta.added_date?.replace('T', ' ')],
       ['原相册', appleAlbums(meta.apple_albums_json), 'private-metadata'],
       ['源设备收藏', meta.apple_favorite === 1 ? '已收藏' : ''],

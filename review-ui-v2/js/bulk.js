@@ -1,16 +1,28 @@
+import { folderOutput } from './folder-output.js';
 import { api, url } from './api.js';
 import { navigate, prefs, route } from './state.js';
 import { $, button, node, run, toast } from './dom.js';
 import { maintainAssets } from './trash.js';
 
 let bulkEnabled;
-export function displayBulk(selected, selectionMode) {
-  document.body.classList.toggle('multi-select', selectionMode);
-  $('bulk-capsule').inert = !selectionMode;
-  if (!selectionMode) $('bulk-more').open = false;
-  $('bulk-count').textContent = '已选 ' + selected.size + ' 张';
-  if (bulkEnabled !== Boolean(selected.size)) {
-    bulkEnabled = Boolean(selected.size);
+export function displayBulk(count, actionable, { active, reviewing, canReview, ready, paged }) {
+  document.body.classList.toggle('multi-select', active);
+  document.body.classList.toggle('reviewing-selection', reviewing);
+  $('selection-note').hidden = !reviewing;
+  $('bulk-capsule').inert = !active;
+  if (!active || !ready) $('bulk-more').open = false;
+  $('bulk-count').textContent = reviewing ? '全部已选' : '已选 ' + count + ' 张';
+  $('bulk-scope').hidden = ready && !reviewing && count === actionable;
+  $('bulk-scope').textContent = !ready ? '正在核对范围…' : !actionable ? '本次没有勾选'
+    : (paged ? '本页处理 ' : '本次处理 ') + actionable + ' 张';
+  $('bulk-review').hidden = !canReview;
+  $('bulk-review').textContent = reviewing ? '返回原位' : '查看全部已选';
+  $('bulk-review').disabled = !reviewing && (!ready || !count);
+  $('bulk-exit').textContent = count ? '清空整批' : '退出多选';
+  $('bulk-all').disabled = !ready;
+  $('bulk-compare').textContent = actionable === 1 ? '找相似' : '并排比较';
+  if (bulkEnabled !== Boolean(actionable)) {
+    bulkEnabled = Boolean(actionable);
     for (const id of ['bulk-pattern', 'bulk-collection', 'bulk-cat', 'bulk-private', 'bulk-safe', 'bulk-compare', 'bulk-output', 'bulk-transfer', 'bulk-trash', 'bulk-purge']) $(id).disabled = !bulkEnabled;
   }
 }
@@ -97,17 +109,16 @@ export function initBulk(actions, selected, clearSelection, rangeEntries, picked
   const options = $('bulk-options');
   const controls = [...bar.querySelectorAll(':scope > .cap-btn:not(#bulk-exit)')];
   const fitControls = () => {
-    more.open = false;
-    more.hidden = true;
     for (const control of controls) bar.insertBefore(control, more);
-    const available = document.documentElement.clientWidth - document.querySelector('main').getBoundingClientRect().left - 24;
-    for (const id of ['purge', 'transfer', 'trash', 'compare', 'output', 'safe', 'private', 'collection', 'cat', 'pattern', 'all']) {
-      if (bar.offsetWidth <= available) break;
-      more.hidden = false;
+    for (const id of ['cat', 'transfer', 'safe', 'output', 'private', 'all', 'review']) {
+      if (bar.scrollWidth <= bar.clientWidth) break;
       options.prepend($('bulk-' + id));
     }
   };
-  new ResizeObserver(fitControls).observe(document.querySelector('main'));
+  const size = new ResizeObserver(fitControls);
+  size.observe(bar);
+  size.observe($('bulk-summary'));
+  size.observe($('bulk-exit'));
   options.addEventListener('click', event => {
     if (event.target.closest('button')) more.open = false;
   });
@@ -156,7 +167,6 @@ export function initBulk(actions, selected, clearSelection, rangeEntries, picked
           panel.close();
           if (page !== route) return;
           toast(target.name + ' · ' + label + ' ' + ids.length + ' 张');
-          clearSelection();
           if (String(target.id) === route.collection) await actions.refreshCurrent();
         } finally { pending = false; panel.inert = false; }
       })));
@@ -170,12 +180,12 @@ export function initBulk(actions, selected, clearSelection, rangeEntries, picked
     panel.showModal();
     list.querySelector('[aria-pressed=true]')?.scrollIntoView({ block: 'nearest' });
   }));
-  $('bulk-output').addEventListener('click', () => actions.stageToolItems('output', selected));
-  $('bulk-transfer').addEventListener('click', () => run(() => actions.openTransfer({ selected: [...selected] })));
+  $('bulk-output').addEventListener('click', () => folderOutput(selected, false));
+  $('bulk-transfer').addEventListener('click', () => folderOutput(selected, true, actions.openTransfer));
   for (const [id, action] of [['bulk-trash', 'move'], ['bulk-purge', 'purge']]) {
     $(id).addEventListener('click', () => run(() => maintainAssets(action, [...selected])));
   }
-  $('bulk-exit').addEventListener('click', clearSelection);
+  $('bulk-exit').addEventListener('click', () => clearSelection(true));
   const scope = $('bulk-all');
   function refreshScopes() {
     const entries = rangeEntries();

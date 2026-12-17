@@ -179,7 +179,8 @@ class LibraryTransferTests(unittest.TestCase):
         self.assertEqual(result["states"], {"done": 1, "reverted": 1})
         self.assertEqual((box.source / "one.png").read_bytes(), b"one")
         self.assertEqual((box.target / "one.png").read_bytes(), b"one")
-        box.app.trash.change(box.from_id, [], "emptying", all_items=True)
+        snapshot = box.app.trash.list(box.from_id)["emptySnapshot"]
+        box.app.trash.change(box.from_id, None, "emptying", empty_snapshot=snapshot)
         result = box.engine.revert(batch["id"], box.from_id)
         self.assertEqual(result["status"], "reverted")
         self.assertEqual(result["states"], {"reverted": 2})

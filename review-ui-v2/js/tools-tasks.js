@@ -375,7 +375,7 @@ export function tasks(config) {
   const count = node('span', 'work-muted');
   const [rawLabel, rawLog] = check('原始日志');
   rawLog.disabled = prefs.shield;
-  rawLabel.title = '关闭隐私遮挡后可查看原始日志';
+  rawLabel.title = '关闭展示保护后可查看原始日志';
   const detailsDialog = node('dialog', 'task-step-dialog');
   const stepsDetails = node('div');
   detailsDialog.append(node('h3', '', '进度详情'), stepsDetails,

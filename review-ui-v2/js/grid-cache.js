@@ -94,14 +94,16 @@ export function gridCache() {
     trim();
   }
 
-  function clear(keepThumbs = false) {
+  function clear(keep = () => false) {
     for (const cache of tiers) {
-      if (keepThumbs && cache === thumbs) continue;
-      for (const entry of cache.values()) if (entry.bitmap) release(entry);
-      cache.clear();
+      for (const entry of cache.values()) {
+        if (entry.bitmap && keep(cache, entry.key)) continue;
+        if (entry.bitmap) release(entry);
+        else cache.delete(entry.key);
+      }
       misses.get(cache).clear();
     }
-    if (!keepThumbs) evictions = 0;
+    if (!bytes) evictions = 0;
   }
 
   function snapshot() {

@@ -1,3 +1,4 @@
+import { stopUndo } from './undo.js';
 import { api, latest, thumbnail, url } from './api.js';
 import { $, button, node, protectedItem, run, toast, toggle } from './dom.js';
 import { showTransferHistory } from './transfers.js';
@@ -15,6 +16,7 @@ let actions;
 export function applyPreferences() {
   for (const control of document.querySelectorAll('[data-setting]')) control.checked = prefs[control.dataset.setting];
   document.documentElement.dataset.theme = prefs.theme;
+  document.body.dataset.workspace = prefs.workspace;
   document.body.dataset.fit = prefs.fit;
   document.body.dataset.overlay = prefs.overlay;
   for (const control of document.querySelectorAll('[data-overlay-cycle]')) {
@@ -107,7 +109,7 @@ function renderHistory(rows) {
   }));
   if (!rows.length) list.append(node('p', 'history-undone', '这里还没有记录'));
   if (historyKind !== 'transfers') {
-    $('hist-foot-summary').textContent = '最近 ' + rows.length + ' 条改动 · Ctrl+Z 撤回';
+    $('hist-foot-summary').textContent = '最近 ' + rows.length + ' 条改动 · Ctrl+Z 撤回本页操作';
   }
 }
 
@@ -142,16 +144,12 @@ export async function undoHistory(row) {
   if (undoPending) return;
   undoPending = true;
   try {
-    if (!row) {
-      const { items } = await api('/api/history/recent?limit=50');
-      row = items.find((entry) => entry.canUndo);
-    }
-    if (!row) return toast('没有能撤回的');
+    stopUndo('已在历史中手动撤回，请继续从历史选择');
     const { reverted } = await api('/api/history/undo', {
       method: 'POST', body: { scope: row.scope, sha256: row.sha256, historyId: row.historyId }
     });
-    await loadHistory();
-    if (reverted) await actions.afterUndo();
+    if (reverted && row.kind === 'privacy') actions.beforePrivacyUndo(row.sha256);
+    await Promise.all([loadHistory(), reverted && actions.afterUndo()]);
     toast(reverted ? '已撤回改动' : '这条已经被改过，撤回不了');
   } finally {
     undoPending = false;

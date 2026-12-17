@@ -57,22 +57,36 @@ export function showContextMenu(element, event, actions) {
   menu.firstElementChild.focus({ preventScroll: true });
 }
 
+// Only the surface where the right button went down owns its pending menu.
+// Browsers can dispatch contextmenu on either press or release.
 let rightPress;
+function clearRightPress() { rightPress = null; }
+window.addEventListener('mousedown', clearRightPress, true);
+window.addEventListener('mousemove', event => {
+  if (!(event.buttons & 2)) clearRightPress();
+}, true);
+window.addEventListener('mouseup', event => {
+  if (event.button !== 2) return;
+  const press = rightPress;
+  clearRightPress();
+  if (press?.enabled()) press.show?.();
+}, true);
+window.addEventListener('blur', clearRightPress);
+changes.addEventListener('route', clearRightPress);
+
 export function bindRightWheel(area, enabled, zoom) {
   let suppressMenu = false;
-  window.addEventListener('mousedown', event => {
+  area.addEventListener('mousedown', event => {
     suppressMenu = false;
-    rightPress = event.button === 2 && area.contains(event.target) && enabled() ? { area } : null;
-  }, true);
-  window.addEventListener('mousemove', event => {
-    if (rightPress && !(event.buttons & 2)) rightPress = null;
+    if (event.button === 2 && enabled()) rightPress = { area, enabled };
   }, true);
   area.addEventListener('wheel', event => {
     // WheelEvent.buttons can be zero even while the mouse button is down.
-    if (!(rightPress || (event.buttons & 2)) || !event.deltaY || !enabled()) return;
+    if (!(rightPress?.area === area || (event.buttons & 2)) || !event.deltaY || !enabled()) return;
     suppressMenu = true;
-    if (rightPress) rightPress.show = null;
+    if (rightPress?.area === area) rightPress.show = null;
     zoom(event);
+    event.preventDefault();
   }, { passive: false, capture: true });
   area.addEventListener('contextmenu', event => {
     if (!suppressMenu || event.button !== 2) return;
@@ -80,17 +94,6 @@ export function bindRightWheel(area, enabled, zoom) {
     event.stopPropagation();
     suppressMenu = false;
   }, true);
-  window.addEventListener('mouseup', event => {
-    if (event.button !== 2) return;
-    if (!suppressMenu) rightPress?.show?.();
-    rightPress = null;
-  }, true);
-  function reset() {
-    rightPress = null;
-    suppressMenu = false;
-  }
-  window.addEventListener('blur', reset);
-  changes.addEventListener('route', reset);
 }
 
 export async function copyStaticImage(item, allowed, signal) {

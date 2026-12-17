@@ -77,6 +77,21 @@ def rating_level_sql(plugin, alias: str) -> str:
         ORDER BY sa.analyzed_at DESC, sa.id DESC LIMIT 1), -1)"""
 
 
+def judgment_sql(kind: str, alias: str) -> str:
+    """Separate manual decisions, actual votes and the unrated fallback within a scope."""
+    manual = f"""EXISTS (SELECT 1 FROM manual_privacy_state mp
+        WHERE mp.source_id = {alias}.source_id AND mp.sha256 = {alias}.sha256
+          AND mp.tag IN ('normal', 'nsfw', 'private_self'))"""
+    if kind == "manual":
+        return manual
+    if kind not in ("model", "unrated"):
+        raise ValueError("无效的分级依据")
+    votes = [rating_level_sql(plugin, alias) for plugin in plugins.rating_plugins()]
+    level = f"MAX({', '.join(votes)}, -1)" if votes else "-1"
+    comparison = ">= 0" if kind == "model" else "= -1"
+    return f"(NOT {manual} AND {level} {comparison})"
+
+
 def visual_risk_sql(alias: str, *, require_rating: bool = False) -> str:
     """Use the manual override or the strictest current plugin vote."""
     votes = [rating_level_sql(plugin, alias) for plugin in plugins.rating_plugins()]

@@ -1,7 +1,6 @@
 import { writeNew } from './copy-files.js';
-import { mediaURL } from './api.js';
+import { api, mediaURL, ratingChanges, url } from './api.js';
 import { button, node } from './dom.js';
-import { route } from './state.js';
 
 let active;
 // Only adjustment numbers travel to the next photo, never its pixels or file handle.
@@ -98,34 +97,31 @@ function draw(canvas, image, state, maxSide = Infinity) {
   return [Math.max(1, Math.round(rotated ? sh : sw)), Math.max(1, Math.round(rotated ? sw : sh))];
 }
 
-export function editCopy(item, valid) {
+export function editCopy(item, { rating, canEdit, canCopy, onStale }) {
   if (active) return;
   const dialog = active = node('dialog', 'copy-editor');
-  dialog.setAttribute('aria-label', '复制并编辑');
+  dialog.setAttribute('aria-label', '编辑图片');
   const controller = new AbortController();
   const stage = node('div', 'copy-stage');
   const preview = node('canvas');
   const panel = node('section', 'copy-panel');
   const message = node('p', 'work-muted');
   message.setAttribute('role', 'status');
-  const close = button('关闭', () => dialog.close());
+  const close = button('关闭', requestClose);
   const heading = node('header');
-  heading.append(node('strong', '', '副本精修'), close);
-  const start = button('选择文件夹并复制', () => busy(() => duplicate(true)));
-  start.hidden = !window.showDirectoryPicker;
-  const temporary = button('创建临时副本', () => busy(() => duplicate(false)));
-  message.textContent = (start.hidden ? '' : '选择图库外的文件夹保存初始副本，或使用临时副本。') +
-    '临时副本只在本次编辑中保留，请在关闭前下载精修结果。';
+  heading.append(node('strong', '', '编辑图片'), close);
+  message.textContent = '正在读取图片…';
   const controls = node('div', 'copy-controls');
   controls.hidden = true;
   const note = node('p', 'work-muted', '原图保持不变。静态副本去除拍摄信息，画面中的文字仍可见。实况和动画只取静态画面，精修输出为 SDR。');
-  panel.append(heading, message, start, temporary, controls, note);
+  panel.append(heading, message, controls, note);
   stage.append(preview);
   preview.hidden = true;
   dialog.append(stage, panel);
-  const intro = node('div', 'copy-intro', '副本建立后在这里预览');
+  const intro = node('div', 'copy-intro', '正在打开图片…');
   stage.append(intro);
-  let image, folder, frame, busyNow = false;
+  let image, exported, frame, busyNow = false;
+  let revision = 0, permitted = false, stale = false;
   let state = { ...defaults };
   let history = [state], index = 0;
   const inputs = new Map();
@@ -138,7 +134,21 @@ export function editCopy(item, valid) {
   });
   const reset = button('重置', () => apply(defaults));
   const mirror = button('水平翻转', () => apply({ mirror: !state.mirror }));
-  const save = button('另存精修 PNG', () => busy(exportImage));
+  const copy = button('复制图片', () => busy(copyResult));
+  const normalNote = note.textContent;
+  const retry = button('重新核对', () => recheck());
+  retry.hidden = true;
+  message.after(retry);
+  const save = button('另存 PNG…', () => busy(() => exportImage(true)));
+  save.hidden = !window.showDirectoryPicker;
+  const download = button('下载 PNG', () => busy(() => exportImage(false)));
+  function requestClose() {
+    if (busyNow && image) return;
+    if (!image || exported === JSON.stringify(state) ||
+        Object.keys(defaults).every(key => state[key] === defaults[key]) ||
+        confirm('关闭后会丢弃这次未保存的调整。仍要关闭吗？')) dialog.close();
+  }
+  dialog.addEventListener('cancel', event => { event.preventDefault(); requestClose(); });
   function row(...children) {
     const line = node('div', 'work-actions');
     line.append(...children);
@@ -198,7 +208,7 @@ export function editCopy(item, valid) {
     repaint();
   };
   const footer = node('footer');
-  footer.append(node('span', 'work-muted', '滑动对比 · 左侧未调色'), split, save);
+  footer.append(node('span', 'work-muted', '滑动对比 · 左侧未调色'), split, copy, save, download);
   controls.append(node('small', 'work-muted', '放大后可拖动画面取景。双击滑杆可重置单项。'), footer);
 
   let drag;
@@ -252,9 +262,9 @@ export function editCopy(item, valid) {
         ctx.fillRect(edge, 0, 2, preview.height);
         before.width = before.height = 0;
       }
-      original.textContent = compare ? '返回精修' : '对比原图';
+      original.textContent = compare ? '返回编辑' : '对比原图';
       preview.classList.toggle('pannable', !compare && (state.zoom > 100 || state.crop !== 'original'));
-      save.disabled = compare;
+      copy.disabled = download.disabled = save.disabled = compare;
     });
   }
   function restore(to) {
@@ -275,61 +285,113 @@ export function editCopy(item, valid) {
   async function busy(fn) {
     if (busyNow || drag) return;
     busyNow = true;
-    controls.inert = temporary.disabled = start.disabled = true;
+    controls.inert = true;
+    close.disabled = Boolean(image);
     try { await fn(); }
     catch (error) {
       if (!dialog.open) return;
-      if (error.name === 'AbortError') message.textContent = '已取消。可以重新选择文件夹，或使用临时副本。';
-      else if (error.name === 'NotAllowedError' || error.name === 'SecurityError') {
-        if (image) {
-          folder = null;
-          save.textContent = '下载精修 PNG';
-        }
-        message.textContent = image ? '没有写入权限。调整已保留，可以下载精修 PNG。' :
-          '无法写入该目录。可选择其他文件夹，或使用临时副本后下载。';
-      } else message.textContent = error.message || '未能保存副本。';
+      message.textContent = error.name === 'AbortError' ? '已取消' :
+        error.name === 'NotAllowedError' ? '没有权限，仍可下载 PNG' : error.message || '操作未完成';
+      if (!image) intro.textContent = '图片加载失败，请关闭后重试';
     } finally {
-      controls.inert = temporary.disabled = start.disabled = busyNow = false;
+      controls.inert = close.disabled = busyNow = false;
     }
   }
-  function check() {
-    if (!dialog.open || !valid()) throw new DOMException('已关闭', 'AbortError');
+  function check(version = revision) {
+    if (!dialog.open || !canEdit(item) || version !== revision || document.hidden) {
+      throw new DOMException('已取消', 'AbortError');
+    }
   }
-  async function duplicate(persistent) {
-    const root = persistent && await window.showDirectoryPicker({ id: 'photo-copies', mode: 'readwrite' });
-    check();
-    message.textContent = '正在建立静态副本…';
-    const response = await fetch(mediaURL('/sanitized/' + item.sha256, { rating: route.rating }),
+  function cover(text) {
+    permitted = false;
+    controls.hidden = preview.hidden = true;
+    intro.hidden = false;
+    intro.textContent = text;
+    message.textContent = '本次调整仍保留在这里';
+  }
+  async function verify(forCopy = false) {
+    const version = revision;
+    check(version);
+    let fresh, failed = false;
+    try {
+      fresh = await api(url('/api/items/' + item.sha256, { rating }), { signal: controller.signal });
+    } catch (error) {
+      failed = error.status !== 404;
+    }
+    check(version);
+    if (!fresh || !canEdit(fresh)) {
+      stale = true;
+      cover(failed ? '暂时无法核对分级' : '当前分级或展示保护下无法编辑这张照片');
+      retry.hidden = false;
+      throw new Error('已暂停编辑，调整仍保留。请核对分级后重试。');
+    }
+    copy.hidden = !canCopy(fresh);
+    note.textContent = copy.hidden ? '可另存静态 PNG。画面可能包含敏感内容或文字，保存前请核对。原图保持不变。' : normalNote;
+    if (fresh.visualRating !== item.visualRating || fresh.ocrPrivacy !== item.ocrPrivacy) stale = true;
+    if (forCopy && copy.hidden) throw new Error('当前分级或画面中的文字不允许复制');
+  }
+  async function recheck() {
+    revision++;
+    if (!image || !dialog.open) return;
+    cover('正在核对分级…');
+    retry.hidden = true;
+    if (document.hidden) return;
+    try {
+      await verify();
+      permitted = true;
+      intro.hidden = true;
+      controls.hidden = preview.hidden = false;
+      message.textContent = '调整仅在本次编辑中保留';
+    } catch (error) {
+      if (error.name !== 'AbortError') message.textContent = error.message;
+    }
+  }
+  async function loadImage() {
+    const response = await fetch(mediaURL('/sanitized/' + item.sha256, { rating }),
       { signal: controller.signal, cache: 'no-store' });
-    if (!response.ok) throw new Error('无法读取原图，请确认文件仍在原位置。');
+    if (!response.ok) {
+      stale = true;
+      throw new Error('无法读取原图，请核对分级和文件位置。');
+    }
     const blob = await response.blob();
-    check();
-    folder = root && await root.getDirectoryHandle('照片副本-' + item.sha256.slice(0, 8) + '-' + crypto.randomUUID().slice(0, 8), { create: true });
-    check();
-    const file = folder ? await writeNew(folder, '初始副本.png', blob)
-      : new File([blob], '初始副本.png', { type: 'image/png' });
-    check();
-    const bitmap = await createImageBitmap(file);
-    if (!dialog.open || !valid()) { bitmap.close(); return; }
+    const bitmap = await createImageBitmap(blob);
+    if (!dialog.open || !canEdit(item)) { bitmap.close(); return; }
     image = bitmap;
-    message.textContent = folder ? '初始副本已保存到 ' + folder.name : '临时副本已建立，关闭前请下载精修结果。';
-    if (!folder) save.textContent = '下载精修 PNG';
-    start.hidden = temporary.hidden = intro.hidden = true;
-    controls.hidden = preview.hidden = false;
     restore(0);
-    crop.focus();
+    await recheck();
+    if (permitted) crop.focus();
   }
-  async function exportImage() {
-    check();
-    if (original.getAttribute('aria-pressed') === 'true') return;
-    message.textContent = '正在按裁剪尺寸保存…';
+  async function renderResult(forCopy = false) {
+    const version = revision;
+    check(version);
+    if (!permitted) throw new DOMException('已暂停', 'AbortError');
     const canvas = node('canvas');
     draw(canvas, image, state);
     const blob = await new Promise(resolve => canvas.toBlob(resolve, 'image/png'));
     canvas.width = canvas.height = 0;
     if (!blob) throw new Error('图片过大，未保存精修结果。');
+    check(version);
+    // The editor can outlive its original permissions, even without a tab notification.
+    await verify(forCopy);
+    return blob;
+  }
+  async function copyResult() {
+    if (!permitted || copy.hidden) return;
+    if (!navigator.clipboard?.write || !window.ClipboardItem) throw new Error('浏览器不支持复制，请下载 PNG');
+    message.textContent = '正在复制…';
+    await navigator.clipboard.write([new ClipboardItem({ 'image/png': renderResult(true) })]);
+    exported = JSON.stringify(state);
+    message.textContent = '已复制到剪贴板，未写入文件';
+  }
+  async function exportImage(chooseFolder) {
     check();
-    const name = '精修-' + crypto.randomUUID().slice(0, 8) + '.png';
+    const folder = chooseFolder && await window.showDirectoryPicker({ id: 'photo-copies', mode: 'readwrite' });
+    // Returning from the system picker can also start a focus check.
+    if (folder) await recheck();
+    if (!permitted) return;
+    message.textContent = '正在生成图片…';
+    const blob = await renderResult();
+    const name = '编辑-' + crypto.randomUUID() + '.png';
     if (!folder) {
       const link = node('a');
       const url = URL.createObjectURL(blob);
@@ -340,17 +402,22 @@ export function editCopy(item, valid) {
       message.textContent = '已请求下载 ' + name + '，请在浏览器中确认保存。';
       return;
     }
-    const file = await writeNew(folder, name, blob);
+    const file = await writeNew(folder, name, blob, verify);
+    exported = JSON.stringify(state);
     message.textContent = '已保存到 ' + folder.name + ' / ' + file.name;
   }
   dialog.addEventListener('keydown', event => {
     event.stopPropagation();
     if (!(event.ctrlKey || event.metaKey) || event.altKey) return;
     const key = event.key.toLowerCase();
-    if (!['z', 'y', 's'].includes(key)) return;
+    if (!['z', 'y', 's', 'c'].includes(key)) return;
     event.preventDefault();
-    if (!image || busyNow || drag || event.repeat) return;
-    if (key === 's') save.click();
+    if (!permitted || busyNow || drag || event.repeat) return;
+    if (key === 'c') {
+      if (!copy.hidden) copy.click();
+      else message.textContent = '这张图可能涉及隐私，可核对画面后另存 PNG';
+    }
+    else if (key === 's') (save.hidden ? download : save).click();
     else if (key === 'y' || event.shiftKey) redo.click();
     else undo.click();
   });
@@ -360,8 +427,13 @@ export function editCopy(item, valid) {
     image?.close();
     dialog.remove();
     active = null;
+    if (stale || !permitted) onStale();
   }, { once: true });
+  const options = { signal: controller.signal };
+  ratingChanges?.addEventListener('message', recheck, options);
+  document.addEventListener('visibilitychange', recheck, options);
+  window.addEventListener('focus', recheck, options);
   document.body.append(dialog);
   dialog.showModal();
-  (start.hidden ? temporary : start).focus();
+  busy(loadImage);
 }

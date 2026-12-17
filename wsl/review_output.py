@@ -1,5 +1,8 @@
 from __future__ import annotations
 
+from contextlib import closing
+from project_trash import checked_path, selected_hashes
+from library_registry import overlaps
 import hashlib
 import json
 import re
@@ -13,6 +16,84 @@ from review_common import RETRY_TASK_KINDS, RETRY_EXACT_TASKS, load_album_regist
 
 
 class ReviewOutput:
+    def folder_move(self, body, *, execute=False):
+        """Copy verified files outside managed roots, then journal the exact source paths."""
+        shas = selected_hashes(body)
+        rating = multimodel_insights.rating_space(body.get("rating", "safe"))
+        flat = body.get("placement", "flat") == "flat"
+        if body.get("placement", "flat") not in ("flat", "keep"):
+            raise ValueError("请选择文件放置方式")
+        with self.library_lock, closing(self.store.connect_readonly()) as db:
+            if execute and (self.tasks.process is not None or self._other_running(self.tasks)):
+                raise ValueError("正在运行其他任务。请在任务结束后重新预览")
+            source_id = self.store.source_id(db)
+            source = Path(db.execute("SELECT linux_root FROM sources WHERE id=?", (source_id,)).fetchone()[0])
+            target = copier.validate_target_root(str(body.get("target", "")), source)
+            copier.validate_against_libraries(target, db)
+            if (target.exists() and not target.is_dir()) or any(overlaps(target, path) for path in (
+                    self.trash.root(db), self.runtime_root, Path(__file__).resolve().parents[1])):
+                raise ValueError("请选择应用、运行目录和回收站之外的文件夹")
+            # A content selection includes all active copies in this scoped connection.
+            visible = multimodel_insights.space_filter_sql(rating, "a")
+            rows = db.execute(f"""
+                SELECT a.sha256, a.relative_path FROM assets a
+                WHERE a.source_id=? AND a.state='active' AND a.sha256 IN (SELECT value FROM json_each(?))
+                    AND {visible} ORDER BY a.relative_path
+            """, (source_id, json.dumps(shas))).fetchall()
+            if {row["sha256"] for row in rows} != set(shas):
+                raise ValueError("选中范围或分级有变化，请核对后重新预览")
+            paired = {sha for pair in db.execute("""
+                SELECT photo_sha256,video_sha256 FROM main.live_photo_pairs WHERE source_id=?
+                AND (photo_sha256 IN (SELECT value FROM json_each(?)) OR video_sha256 IN (SELECT value FROM json_each(?)))
+            """, (source_id, json.dumps(shas), json.dumps(shas))) for sha in pair}
+            # Do not separate live components or implicitly add a hidden partner.
+            blocked = set(shas) & paired
+            files, names = [], {}
+            for sha, relative in rows:
+                if sha in paired:
+                    continue
+                original = checked_path(source, relative)
+                if not original.is_file():
+                    raise ValueError("来源文件缺失，请重新扫描后再移动")
+                name = Path(relative).name if flat else relative
+                dest = copier._check_target_path(target, name)
+                key = name.casefold()
+                if key in names:
+                    blocked.update((names[key], sha))
+                names[key] = sha
+                exists = dest.exists()
+                if exists and (not dest.is_file() or copier.file_sha256(dest) != sha):
+                    blocked.add(sha)
+                files.append((sha, relative, name, exists))
+            ready = [item for item in files if item[0] not in blocked]
+            signature = [source_id, str(source), self.sub_scope, str(target), rating, flat, sorted(shas), ready]
+            plan_id = hashlib.sha256(json.dumps(signature).encode()).hexdigest()
+            result = dict(planId=plan_id, target=copier.display_path(str(target)), ready=len(ready),
+                          contents=len(shas)-len(blocked), live=len(paired.intersection(shas)),
+                          conflicts=len(blocked-paired), reused=sum(item[3] for item in ready))
+            if not execute:
+                return result
+            if body.get("confirm") is not True or body.get("planId") != plan_id or not ready:
+                raise ValueError("移动范围或目标已变化，请重新预览")
+            for sha, relative, name, exists in ready:
+                original = checked_path(source, relative)
+                if not original.is_file() or copier.file_sha256(original) != sha:
+                    raise ValueError("来源文件已变化，尚未移走原件，请重新扫描")
+                dest = copier._check_target_path(target, name)
+                if not exists:
+                    dest.parent.mkdir(parents=True, exist_ok=True)
+                    copier._publish_verified(original, dest, sha)
+            copier.validate_target_root(str(target), source)
+            copier.validate_against_libraries(target, db)
+            for sha, _, name, _ in ready:
+                dest = copier._check_target_path(target, name)
+                if not dest.is_file() or copier.file_sha256(dest) != sha:
+                    raise ValueError("目标校验失败，尚未移走原件，请重新预览")
+            moved = sorted(set(shas) - blocked)
+            change = self.trash.move(source_id, moved, "移到文件夹", expected_paths={
+                (sha, relative) for sha, relative, _, _ in ready})
+            return {**result, **change, "removed": moved if not change["errors"] else []}
+
     def plan_output(
         self, target: str, category: str = "", sha256s: Any = None, scope: str = "all",
         classification: str = "categorized", nsfw_level: str = "", *, pattern_id=None, pattern_threshold=None, rating="all",

@@ -8,6 +8,7 @@ import { renderDetails } from './details.js';
 import { videoItem } from './metadata.js';
 import { linkPhoto, navigate, prefs, route, setPreference } from './state.js';
 import { imageZoom } from './zoom.js';
+import { bindViewerMouse } from './viewer-mouse.js';
 import { editCopy, closeEditor } from './copy-editor.js';
 
 const dialog = $('viewer');
@@ -17,6 +18,7 @@ const quality = $('viewer-quality');
 const retryOriginal = $('viewer-retry-original');
 const zoom = imageZoom(media, $('viewer-zoom'), $('viewer-fit'), $('viewer-original-size'));
 let items = [];
+let removed;
 let index = 0;
 let revealed = false;
 let focusReturn;
@@ -25,6 +27,8 @@ let actions;
 let comparing = false;
 let comparison;
 let returnState;
+let pickOrigin;
+let navigation = 0;
 let live = false;
 let metadataReady = false;
 let related;
@@ -38,8 +42,13 @@ let heldView;
 let originalTimer;
 hold.onclick = () => hold.setAttribute('aria-pressed', String(hold.getAttribute('aria-pressed') !== 'true'));
 
+function viewerRating() {
+  // A private-only pattern can include reference photos from other tiers.
+  return review && route.view === 'patterns' && route.rating === 'private' ? 'all' : route.rating;
+}
+
 function hqURL(item) {
-  return mediaURL('/api/preview/' + item.sha256, { tier: 'hq', rating: route.rating });
+  return mediaURL('/api/preview/' + item.sha256, { tier: 'hq', rating: viewerRating() });
 }
 
 function fullSide(item) {
@@ -74,7 +83,7 @@ async function loadOriginal() {
   image.alt = '';
   image.fetchPriority = 'low';
   pendingOriginal = image;
-  image.src = mediaURL('/original/' + item.sha256);
+  image.src = mediaURL('/original/' + item.sha256, { rating: viewerRating() });
   try {
     await image.decode();
     if (pendingOriginal !== image || !isCurrent(item.sha256) || masked(current())) return;
@@ -104,13 +113,13 @@ function masked(item) {
 }
 
 function makeImage(item, quality = 'thumb') {
-  const src = quality === 'hq' ? hqURL(item) : thumbnail(item.sha256);
+  const src = quality === 'hq' ? hqURL(item) : thumbnail(item.sha256, viewerRating());
   const image = warmed.get(src) || node('img');
   warmed.delete(src);
   image.alt = '';
   image.draggable = false;
   if (quality === 'hq') image.addEventListener('error', () => {
-    image.src = thumbnail(item.sha256);
+    image.src = thumbnail(item.sha256, viewerRating());
   }, { once: true });
   image.fetchPriority = 'high';
   if (!image.hasAttribute('src')) image.src = src;
@@ -123,7 +132,7 @@ function makeVideo(sha, autoPlay) {
   video.playsInline = true;
   video.preload = 'metadata';
   video.autoplay = autoPlay;
-  video.src = mediaURL('/original/' + sha);
+  video.src = mediaURL('/original/' + sha, autoPlay ? {} : { rating: viewerRating() });
   video.addEventListener('error', () => toast('这个浏览器放不了这段视频'));
   return video;
 }
@@ -185,20 +194,48 @@ async function markSample(type) {
   if ($('viewer-sample').hidden || !review || !viewerOpen()) return;
   const sha = current().sha256;
   const session = review;
-  const sequence = items;
+  const at = navigation;
   const advance = $('viewer-sample-next').checked && session.label(sha) !== type;
   if (savingSamples.has(sha)) return;
   savingSamples.add(sha);
   syncReview();
   try {
     await session.sample(sha, type);
-    if (advance && sequence === items && session === review && viewerOpen() &&
-        !live && !comparing && !masked(current()) && session.label(sha) === type &&
+    if (advance && at === navigation && session === review && isCurrent(sha) &&
+        !live && !masked(current()) && session.label(sha) === type &&
         !document.querySelector('.copy-editor[open]')) move(1);
   } finally {
     savingSamples.delete(sha);
     syncReview();
   }
+}
+
+export function syncViewerSelection() {
+  if (comparing) return comparison?.syncSelection();
+  const selection = current() && !review ? actions.viewerSelection(current().sha256) : null;
+  const pick = $('viewer-pick');
+  const picks = $('viewer-picks');
+  const compare = $('viewer-compare');
+  const count = $('viewer-count');
+  const locate = $('viewer-locate');
+  locate.hidden = !current() || (!selection && items.length < 2);
+  locate.disabled = !selection;
+  locate.title = selection ? '在图库中查看这张照片' : '';
+  pick.hidden = compare.hidden = count.hidden = !selection;
+  picks.hidden = !selection && !pickOrigin;
+  picks.textContent = pickOrigin ? '返回原位' : '复看已选';
+  picks.disabled = !pickOrigin && !selection?.count;
+  picks.title = pickOrigin ? '回到开始复看时的照片' : '只看当前范围内勾选的照片，取消勾选后仍能翻回来';
+  if (!selection) return;
+  pick.disabled = !metadataReady;
+  pick.setAttribute('aria-pressed', String(selection.picked));
+  pick.textContent = selection.picked ? '✓ 已选' : '勾选';
+  compare.disabled = selection.count < 2;
+  compare.title = compare.disabled ? '勾选至少两张照片'
+    : selection.picked ? '把当前照片放在左边，与本次已选的其他照片比较' : '只比较本次勾选的照片';
+  count.textContent = (selection.total === selection.count ? '已选 ' : '本次 ') +
+    selection.count.toLocaleString() + ' 张';
+  count.title = '共选 ' + selection.total.toLocaleString() + ' 张，本次 ' + selection.count.toLocaleString() + ' 张';
 }
 
 function syncControls() {
@@ -212,9 +249,13 @@ function syncControls() {
   $('viewer-info').disabled = comparing;
   $('viewer-info').setAttribute('aria-pressed', String(!sidebar.hidden));
   hold.hidden = comparing || !item || masked(item) || live || video(item);
-  $('viewer-position').textContent = !comparing && items.length > 1 ? (index + 1) + ' / ' + items.length : '';
+  syncViewerSelection();
+  $('viewer-position').style.minWidth = items.length > 1 && !comparing ? (2 * String(items.length).length + 4) + 'ch' : '';
+  $('viewer-position').textContent = !comparing && item
+    ? (pickOrigin ? '复看 ' : '') + (index + 1) + ' / ' + items.length : '';
   $('viewer-more').hidden = comparing;
-  $('viewer-copy').hidden = $('viewer-edit').hidden = !canCopy(item);
+  $('viewer-copy').hidden = !canCopy(item);
+  $('viewer-edit').hidden = !canEdit(item);
   if ($('viewer-edit').hidden) closeEditor();
   $('viewer-live').hidden = !visibleActions || !item?.liveVideoSha256 || (prefs.shield && item.liveVideoProtected);
   $('viewer-live').textContent = live ? '返回静态图' : '播放实况';
@@ -244,8 +285,9 @@ function render() {
   $('viewer-reveal').hidden = true;
   syncControls();
   if (comparing) {
+    dialog.querySelector('.viewer-top').prepend(comparison.bar);
     media.append(comparison.root);
-    comparison.recloak();
+    comparison.refresh();
     return;
   }
   const item = current();
@@ -275,14 +317,12 @@ function render() {
 export async function refreshViewer({ recloak = false } = {}) {
   if (!viewerOpen() || !current()) return;
   if (comparison) {
-    await comparison.refresh();
-    if (viewerOpen() && comparison) render();
-    return;
+    if (!comparison.root.isConnected) media.append(comparison.root);
+    return comparison.refresh();
   }
   const sha = current().sha256;
   const prior = masked(current());
-  // Private-only results can still show reference samples from other tiers.
-  const rating = review && route.view === 'patterns' && route.rating === 'private' ? 'all' : route.rating;
+  const rating = viewerRating();
   let detail;
   try {
     detail = await latest('viewer-detail', signal =>
@@ -322,6 +362,7 @@ export function recloakViewer() {
 }
 
 function begin(list, selected, trigger, compare = false) {
+  navigation++;
   cancelReads();
   if (!viewerOpen()) {
     focusReturn = trigger;
@@ -329,7 +370,10 @@ function begin(list, selected, trigger, compare = false) {
     dialog.showModal();
   }
   comparison?.dispose();
-  if (items !== list) items = [...list];
+  if (items !== list) {
+    removed = undefined;
+    items = list;
+  }
   index = selected;
   if (!compare) linkPhoto(items[index].sha256);
   comparing = compare;
@@ -346,25 +390,92 @@ function begin(list, selected, trigger, compare = false) {
 
 export function openViewer(item, list, trigger = document.activeElement, sampleReview) {
   review = sampleReview;
-  returnState = undefined;
+  returnState = pickOrigin = undefined;
   const selected = list.findIndex((entry) => entry.sha256 === item.sha256);
-  begin(selected < 0 ? [item] : list, Math.max(0, selected), trigger);
+  begin(selected < 0 ? [item] : [...list], Math.max(0, selected), trigger);
 }
 
 function openComparison(list, back) {
-  const unique = [...new Map(list.filter((entry) => entry?.sha256).map((entry) => [entry.sha256, entry])).values()];
-  if (unique.length < 2) return toast('\u6ca1\u6709\u53ef\u5bf9\u6bd4\u7684\u5019\u9009\u56fe');
+  const unique = Array.from(new Set(list.map(entry => entry?.sha256).filter(Boolean)), sha256 => ({ sha256 }));
+  if (unique.length < 2) return toast('没有可比较的其他照片');
   returnState = back;
   begin(unique, 0, document.activeElement, true);
 }
 
 export function compareViewer(list) {
-  review = undefined;
+  review = pickOrigin = undefined;
   openComparison(list);
 }
 
+function viewerPosition() {
+  return { items, index, removed, view: zoom.snapshot() };
+}
+
+function restorePosition(state) {
+  if (!state.items.length) return dialog.close();
+  heldView = state.view;
+  begin(state.items, state.index, focusReturn);
+  removed = state.removed;
+}
+
 function compareFromViewer(list) {
-  openComparison(list, { items, index });
+  openComparison(list, viewerPosition());
+}
+
+function comparePicks() {
+  const picked = actions.pickedItems();
+  const here = picked.findIndex(item => item.sha256 === current()?.sha256);
+  if (here > 0) picked.unshift(...picked.splice(here, 1));
+  if (picked.length >= 2) compareFromViewer(picked);
+}
+
+function reviewPicks() {
+  if (pickOrigin) {
+    const back = pickOrigin;
+    pickOrigin = undefined;
+    return restorePosition(back);
+  }
+  const picked = actions.pickedItems();
+  if (!picked.length) return;
+  // Freeze this pass so an accidental uncheck never removes the photo under the pointer.
+  pickOrigin = viewerPosition();
+  const here = picked.findIndex(item => item.sha256 === current()?.sha256);
+  if (here >= 0) heldView = pickOrigin.view;
+  begin(picked, Math.max(0, here), focusReturn);
+}
+
+export function updateViewerAfterTrash(sha, restored) {
+  if (!viewerOpen()) return;
+  if (comparing) return dialog.close();
+  if (pickOrigin) adjustSequence(pickOrigin, sha, restored);
+  const sequence = { items, index, removed };
+  const before = current();
+  if (!adjustSequence(sequence, sha, restored)) return;
+  removed = sequence.removed;
+  if (!items.length) return pickOrigin ? reviewPicks() : dialog.close();
+  if (items[sequence.index] !== before) begin(items, sequence.index, focusReturn);
+  else {
+    index = sequence.index;
+    syncControls();
+  }
+}
+
+function adjustSequence(sequence, sha, restored) {
+  const { items, removed } = sequence;
+  if (restored) {
+    if (removed?.sha !== sha) return false;
+    items.splice(removed.at, 0, { sha256: sha, visualRating: 'private', stub: true });
+    if (sequence.index >= removed.at) sequence.index++;
+    sequence.removed = undefined;
+  } else {
+    const at = items.findIndex(item => item.sha256 === sha);
+    if (at < 0) return false;
+    sequence.removed = { sha, at };
+    items.splice(at, 1);
+    if (at === sequence.index) sequence.view = undefined;
+    if (at < sequence.index || sequence.index === items.length) sequence.index--;
+  }
+  return true;
 }
 
 function move(delta) {
@@ -388,6 +499,11 @@ export function syncViewerDetails() {
 
 const command = /Mac|iPhone|iPad/.test(navigator.platform) ? '⌘' : 'Ctrl+';
 let copying;
+function canEdit(item) {
+  return item && isCurrent(item.sha256) && metadataReady && !live && !comparing && !video(item) &&
+    !(prefs.shield && protectedItem(item));
+}
+
 function canCopy(item) {
   return item && isCurrent(item.sha256) && metadataReady && !live && !video(item) &&
     !protectedItem(item) && !masked(item);
@@ -414,9 +530,11 @@ function viewerMenu() {
   const item = current();
   if (!item || comparing) return [];
   const menu = [];
+  if (!$('viewer-locate').disabled) menu.push(['在图库中查看', () => $('viewer-locate').click()]);
   if (canCopy(item)) {
-    menu.push(['复制图片', copyImage, command + 'C / Y'], ['复制并编辑', () => $('viewer-edit').click(), 'E']);
+    menu.push(['复制图片', copyImage, command + 'C / Y']);
   }
+  if (canEdit(item)) menu.push(['编辑', () => $('viewer-edit').click(), 'E']);
   if (metadataReady && !prefs.shield && item.paths?.[0]) {
     menu.push(['复制文件路径', async () => {
       if (prefs.shield || !isCurrent(item.sha256)) return;
@@ -475,7 +593,7 @@ export function viewerShortcut(event, editing) {
       case '0': zoom.fit(); return true;
       case 'z': if (!event.repeat) zoom.actual(); return true;
       case 'y': if (!event.repeat && wantsImageCopy()) run(copyImage); return true;
-      case 'e': if (!event.repeat && canCopy(current())) $('viewer-edit').click(); return true;
+      case 'e': if (!event.repeat && canEdit(current())) $('viewer-edit').click(); return true;
     }
   }
   switch (event.key.toLowerCase()) {
@@ -500,13 +618,37 @@ export function viewerShortcut(event, editing) {
 
 export function initViewer(handlers) {
   actions = handlers;
+  $('viewer-locate').onclick = () => {
+    const sha = current()?.sha256;
+    if (comparing || !sha || !actions.viewerSelection(sha)) return;
+    resolveFocus = undefined;
+    dialog.close();
+    run(() => actions.showInGallery(sha));
+  };
+  $('viewer-picks').onclick = reviewPicks;
+  $('viewer-compare').onclick = comparePicks;
+  $('viewer-pick').onclick = () => {
+    if (!metadataReady || !current() || comparing || review) return;
+    actions.viewerSelection(current().sha256, true);
+  };
   for (const type of ['positive', 'negative']) {
     $('viewer-' + type).addEventListener('click', () => run(() => markSample(type)));
   }
   $('viewer-edit').addEventListener('click', () => {
     const item = current();
-    if (!item || !metadataReady || protectedItem(item) || live || comparing) return;
-    editCopy(item, () => isCurrent(item.sha256) && metadataReady && !protectedItem(current()));
+    if (!canEdit(item)) return;
+    editCopy(item, {
+      rating: viewerRating(), canEdit, canCopy,
+      onStale() {
+        if (!isCurrent(item.sha256)) return;
+        media.replaceChildren();
+        sidebar.replaceChildren();
+        warmed.clear();
+        metadataReady = false;
+        syncControls();
+        actions.refreshAfterEditor(item.sha256);
+      },
+    });
   });
   bindContextMenu(media, viewerMenu);
   $('viewer-more').onclick = moreActions;
@@ -518,23 +660,19 @@ export function initViewer(handlers) {
   });
   $('viewer-copy').onclick = () => run(copyImage);
   $('viewer-copy').title += ' (' + command + 'C / Y)';
-  $('viewer-edit').title = '复制并编辑 (E)';
-  $('viewer-prev').title = '上一项 (← / Page Up)';
-  $('viewer-next').title = '下一项 (→ / Page Down)';
+  $('viewer-edit').title = '编辑 (E)';
+  $('viewer-prev').title = '上一项（向上滚动 / ← / Page Up）';
+  $('viewer-next').title = '下一项（向下滚动 / → / Page Down）';
   $('viewer-fit').title = '适应窗口 (0)';
-  $('viewer-original-size').title = '原始大小 (Z)';
-  $('viewer-zoom').title = '滚轮缩放 · 双击放大或还原 · 放大后拖动 · Shift + 滚轮翻页';
-  let lastTurn = -Infinity;
-  media.addEventListener('wheel', event => {
-    if (!event.shiftKey || event.ctrlKey || event.metaKey || event.altKey || hold.hidden) return;
-    const delta = event.deltaY || event.deltaX;
-    if (!delta) return;
-    event.preventDefault();
-    event.stopImmediatePropagation();
-    if (event.timeStamp - lastTurn < 200) return;
-    lastTurn = event.timeStamp;
-    move(Math.sign(delta));
-  }, { capture: true, passive: false });
+  $('viewer-original-size').title = '原始大小 100% (Z)';
+  $('viewer-zoom').title = '滚轮翻图 · 按住右键滚动缩放 · 双击放大或还原 · 放大后拖动';
+  $('viewer-plus').onclick = () => zoom.step(1.25);
+  $('viewer-minus').onclick = () => zoom.step(0.8);
+  bindViewerMouse(media, {
+    move, zoom,
+    photo: () => viewerOpen() && !comparing && !live && current() && !video(current()),
+    currentKey: () => current()?.sha256
+  });
   $('viewer-prev').addEventListener('click', () => move(-1));
   $('viewer-next').addEventListener('click', () => move(1));
   $('viewer-close').addEventListener('click', () => dialog.close());
@@ -545,7 +683,7 @@ export function initViewer(handlers) {
   $('viewer-return').addEventListener('click', () => {
     const state = returnState;
     returnState = undefined;
-    if (state) begin(state.items, state.index, focusReturn);
+    if (state) restorePosition(state);
   });
   dialog.addEventListener('close', () => {
     if (dialog.open) return;
@@ -563,7 +701,7 @@ export function initViewer(handlers) {
     hold.setAttribute('aria-pressed', 'false');
     items = [];
     related = undefined;
-    returnState = undefined;
+    pickOrigin = returnState = removed = undefined;
     revealed = false;
     live = false;
     render();

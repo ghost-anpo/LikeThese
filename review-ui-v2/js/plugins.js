@@ -56,7 +56,7 @@ export function initPlugins(refreshCurrent) {
         method: 'POST', body: { capability: group.capability, ids }
       });
       for (const plugin of group.plugins) plugin.active = result.ids.includes(plugin.id);
-      await refreshCurrent();
+      await refreshCurrent(group.capability);
     } finally {
       saving = false;
       container.inert = false;

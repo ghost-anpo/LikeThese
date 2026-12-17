@@ -89,15 +89,16 @@ class ReviewSubScopes(unittest.TestCase):
     def test_folder_overview_respects_current_privacy_and_sibling_boundary(self):
         inside = self.shas["Cap_%/desktop.png"]
         outside = self.shas["CapXX/other.png"]
-        self.app.store.save_privacy_decisions([inside, outside], "normal")
+        other = self.shas["root.png"]
+        self.app.store.save_privacy_decisions([inside, outside, other], "normal")
         with closing(self.app.store.connect()) as db, db:
             db.executemany("""INSERT INTO asset_metadata
                 (source_id,sha256,status,extractor_version,source_app,extracted_at)
-                VALUES(1,?,'ok',1,?,'now')""", [(inside, "Camera"), (outside, "Other")])
+                VALUES(1,?,'ok',1,?,'now')""", [(inside, "Camera"), (outside, "Camera"), (other, "Other")])
         folder = self.app.for_library(1, "Cap_%")
         def apps():
             return folder.store.list_places("safe", visual_rating=True, filters_only=True)["sourceApps"]
-        self.assertEqual(apps(), [{"sourceApp": "Camera"}])
+        self.assertEqual(apps(), [{"sourceApp": "Camera", "count": 1}])
         query = {"classification": ["all"], "rating": ["safe"]}
         self.assertEqual(folder.gallery_overview(query, space="safe")["shas"], [inside])
         self.app.store.save_privacy_decisions([inside], "nsfw")

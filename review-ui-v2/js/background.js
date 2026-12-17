@@ -18,7 +18,7 @@ function describe(status) {
 // 还没识别的图: counted as safe or as private until a model or the user rates them.
 const UNRATED_NOTES = {
   visible: '还没分级的图当作安全显示，识别完按结果调整。',
-  private: '还没分级的图当作私密：只在「全部」和「私密」里出现，隐私遮挡会遮住，识别完按结果调整。'
+  private: '还没分级的图当作私密：只在「全部」和「私密」里出现，展示保护会遮住，识别完按结果调整。'
 };
 
 function initUnrated() {

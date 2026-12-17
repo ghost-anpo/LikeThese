@@ -2,7 +2,7 @@ import { api, mediaURL, thumbnail, url } from './api.js';
 import { button, fileName, node, ocrClue, protectedItem, run, toast } from './dom.js';
 import { analysis, assetSize, colorNames, fileModifiedDate, finite, photographyDetails,
   ratingName, scoreText } from './metadata.js';
-import { prefs } from './state.js';
+import { prefs, route } from './state.js';
 
 import { maintainAssets, maintenanceLabels } from './trash.js';
 
@@ -89,7 +89,7 @@ function selectField(label, entries, value, handler) {
 }
 
 function noteEditor(item, callbacks) {
-  const block = section('备注');
+  const block = section('备注', 'note', Boolean(item.memoryNote?.note || drafts.has(item.sha256)));
   const area = node('textarea');
   area.rows = 3;
   area.maxLength = 1000;
@@ -220,7 +220,7 @@ function ocrSummary(item, callbacks, allowText) {
 }
 
 function advanced(item, callbacks, concealed) {
-  const panel = section('文件', 'file');
+  const panel = section('文件', 'file', false);
   const paths = (item.paths || []).filter(Boolean);
   if (!concealed) {
     for (const path of paths) {
@@ -287,14 +287,14 @@ function similarSection(item, state, callbacks) {
   else if (state.error) panel.append(quiet(state.error));
   else if (!state.items?.length) panel.append(quiet('没找到相似的图'));
   else {
-    panel.append(action('并排对比', () => callbacks.compare([item, ...state.items])));
+    panel.append(action('并排比较', () => callbacks.compare([item, ...state.items])));
     const grid = node('div', 'detail-similar');
     for (const candidate of state.items) {
       const masked = prefs.shield && protectedItem(candidate);
       const preview = action('', () => callbacks.compare([item, candidate,
         ...state.items.filter(({ sha256 }) => sha256 !== candidate.sha256)]));
       const thumb = node('img');
-      thumb.src = thumbnail(candidate.sha256);
+      thumb.src = thumbnail(candidate.sha256, route.rating);
       thumb.alt = '';
       thumb.classList.toggle('sensitive-thumb', masked);
       const score = Number.isFinite(candidate.semanticScore)
@@ -320,7 +320,8 @@ export function renderDetails(sidebar, item, { related, metadataReady, revealed 
     const place = item.metadata?.location_label;
     overview.replaceChildren(fields([
       taken ? ['拍摄时间', taken] : ['修改时间', fileModifiedDate(item)],
-      ['分辨率 / 体积', size],
+      [item.width || item.metadata?.width ? '分辨率 / 体积' : '文件大小', size],
+      ['来源应用', item.metadata?.source_app || item.sourceApp],
       ['拍摄地点', place, 'location-name'],
       ['海拔', elevation, 'location-name']
     ]));
@@ -343,15 +344,15 @@ export function renderDetails(sidebar, item, { related, metadataReady, revealed 
   if (related) organize.append(similarSection(item, related, callbacks));
   if (item.people?.length && !protectedMetadata) organize.append(peopleSection(item, callbacks));
   if (!metadataReady) organize.append(quiet('正在读取详情…'));
-  else if (protectedMetadata) organize.append(quiet('隐私遮挡开着，这张图的文字和文件信息先不显示'));
+  else if (protectedMetadata) organize.append(quiet('展示保护开着，这张图的文字和文件信息先不显示'));
   else organize.append(noteEditor(item, callbacks));
   sidebar.append(core, organize);
   if (!metadataReady) return;
 
-  const capture = section('拍摄与设备详情', 'capture');
+  const capture = section('拍摄与设备', 'capture', false);
   const captureFields = node('div', 'detail-capture-fields');
   capture.append(captureFields);
-  const analyses = section('画面识别与标签', 'analysis');
+  const analyses = section('画面识别与标签', 'analysis', false);
   analyses.append(safetySummary(item, protectedMetadata), qualitySummary(item),
     ocrSummary(item, callbacks, !protectedMetadata || revealed));
   if (!protectedMetadata && item.toolDetails?.some((tool) => tool.input_provenance)) {
@@ -374,7 +375,7 @@ export function renderDetails(sidebar, item, { related, metadataReady, revealed 
   sidebar.append(capture, analyses, panel);
 
   if (protectedMetadata) {
-    captureFields.append(quiet('隐私遮挡开着，拍摄信息先不显示'));
+    captureFields.append(quiet('展示保护开着，拍摄信息先不显示'));
     return;
   }
   const renderCapture = (photo, status) => {

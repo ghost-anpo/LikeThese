@@ -1,5 +1,6 @@
+import { sourcePicker } from './source-picker.js';
 import { api, cancel, latest, url } from './api.js';
-import { $, button, run, toggle } from './dom.js';
+import { $, button, node, run, toggle } from './dom.js';
 import { navigate, prefs, resetFilters, route, setPreference, types } from './state.js';
 
 const colors = {
@@ -7,55 +8,43 @@ const colors = {
   green: ['#62a66e', '绿'], cyan: ['#59a8aa', '青'], blue: ['#5888ce', '蓝'],
   purple: ['#8868ba', '紫'], pink: ['#c674a4', '粉'], bw: ['#9a9a9a', '黑白灰']
 };
-const fields = { 'source-app': 'app', camera: 'camera', location: 'place', gps: 'gps', month: 'month' };
+const fields = { judgment: 'judgment', camera: 'camera', location: 'place', gps: 'gps', month: 'month' };
 const search = $('search-input');
-const column = $('float-column');
-const rail = [...column.querySelectorAll('.rail-item')];
-const options = $('filter-options');
-let closeTimer;
+const filters = $('filter-panel');
+const view = $('view-panel');
+let activePanel;
 let searchTimer;
 let facets;
 let facetsRating;
 let pendingFacets;
+const sources = sourcePicker(names => patch({
+  app: names.length === 1 ? names[0] : '', apps: names.length > 1 ? JSON.stringify(names) : ''
+}));
 
-function setStrip(name) {
-  if (!options.hidden && name !== 'filter') return;
-  clearTimeout(closeTimer);
-  column.classList.add('expanded');
-  $('float-trigger').setAttribute('aria-expanded', 'true');
-  rail.forEach((item) => {
-    const open = item.dataset.flyout === name;
-    item.classList.toggle('open', open);
-    item.querySelector('.flyout-strip').inert = !open;
-    item.querySelector('.rail-btn').setAttribute('aria-expanded', String(open));
-  });
-  if (name !== 'filter') showMore(false);
-  else run(fetchFacets);
+export const closeSources = () => sources.close();
+
+function openPanel(name) {
+  activePanel = name;
+  filters.hidden = name !== 'filters';
+  view.hidden = name !== 'view';
+  $('float-trigger').setAttribute('aria-expanded', String(!filters.hidden));
+  $('view-trigger').setAttribute('aria-expanded', String(!view.hidden));
+  if ((!filters.hidden || sources.open) && route.view === 'gallery') run(fetchFacets);
 }
 
 export function closeDock() {
-  clearTimeout(closeTimer);
-  column.classList.remove('expanded');
-  $('float-trigger').setAttribute('aria-expanded', 'false');
-  $('float-trigger').blur();
-  rail.forEach((item) => {
-    item.classList.remove('open');
-    item.querySelector('.flyout-strip').inert = true;
-    item.querySelector('.rail-btn').setAttribute('aria-expanded', 'false');
-  });
-  showMore(false);
+  if (sources.close(true)) return true;
+  if (!activePanel) return false;
+  openPanel(null);
+  return true;
 }
 
-function scheduleClose() {
-  clearTimeout(closeTimer);
-  if (!options.hidden) return;
-  closeTimer = setTimeout(() => {
-    if (document.activeElement !== search && !options.contains(document.activeElement) && !column.matches(':hover')) closeDock();
-  }, 190);
+function expandTools() {
+  if (prefs.sidebar < 176) setPreference('sidebar', 212);
 }
 
 export function focusSearch() {
-  setStrip('search');
+  expandTools();
   search.focus();
 }
 
@@ -79,7 +68,7 @@ function applyOptions(id, entries, label, mask = false) {
 function renderFacets() {
   if (!facets || facetsRating !== route.rating) return;
   const [places, dates] = facets;
-  applyOptions('source-app', (places.sourceApps || []).map((item) => [item.sourceApp, item.sourceApp]), '全部来源');
+  sources.load(places.sourceApps || []);
   applyOptions('camera', (places.cameras || []).map((item) => [item.cameraModel, item.cameraModel]), '全部设备');
   applyOptions('location', (places.places || []).map((item) => [item.locationLabel, item.locationLabel]), '全部地点', prefs.shield);
   applyOptions('month', (dates.months || []).map((item) => [
@@ -90,11 +79,12 @@ function renderFacets() {
 export function invalidateFacets() {
   cancel('facets');
   pendingFacets = facets = facetsRating = undefined;
-  for (const id of ['source-app', 'camera', 'location', 'month']) {
+  sources.reset();
+  for (const id of ['camera', 'location', 'month']) {
     $(id).replaceChildren(new Option('正在加载…', ''));
     $(id).disabled = true;
   }
-  if (!options.hidden) run(fetchFacets);
+  if ((!filters.hidden || sources.open) && route.view === 'gallery') run(fetchFacets);
 }
 
 async function fetchFacets() {
@@ -102,7 +92,7 @@ async function fetchFacets() {
   if (facetsRating === rating || pendingFacets?.rating === rating) return;
   const request = { rating };
   pendingFacets = request;
-  const controls = ['source-app', 'camera', 'location', 'month'].map(id => $(id));
+  const controls = ['camera', 'location', 'month'].map(id => $(id));
   for (const control of controls) {
     control.disabled = true;
     control.replaceChildren(new Option('正在加载…', ''));
@@ -120,19 +110,13 @@ async function fetchFacets() {
   } finally {
     if (pendingFacets === request) {
       pendingFacets = undefined;
+      if (facetsRating !== rating) sources.reset('加载失败，请重新打开来源应用');
       for (const control of controls) {
         control.disabled = facetsRating !== route.rating;
         if (control.disabled) control.replaceChildren(new Option('重新打开以加载', ''));
       }
     }
   }
-}
-
-function showMore(open) {
-  options.hidden = !open;
-  $('more-filters').setAttribute('aria-expanded', String(open));
-  $('more-filters').textContent = open ? '更多 ▴' : '更多 ▾';
-  if (open) run(fetchFacets);
 }
 
 function syncField(id, value) {
@@ -148,9 +132,11 @@ function syncField(id, value) {
   select.value = value;
 }
 
-export function syncDock(total = null) {
+let resultTotal = null;
+export function syncDock(total = resultTotal) {
+  resultTotal = total;
   if ((pendingFacets || facets) && (pendingFacets?.rating ?? facetsRating) !== route.rating) invalidateFacets();
-  search.placeholder = route.mode === 'semantic' ? '描述画面或输入图片中的文字…' : '搜索文件名、截图文字或年份…';
+  search.placeholder = route.mode === 'semantic' ? '描述画面或文字…' : '搜文件名、文字、年份…';
   if (search.value.trim() !== route.q && document.activeElement !== search) search.value = route.q;
   toggle('[data-search-mode]', 'searchMode', route.mode);
   toggle('[data-type]', 'type', route.type || 'all');
@@ -159,14 +145,17 @@ export function syncDock(total = null) {
   toggle('[data-color]', 'color', route.color);
   toggle('#quick-fit-pills [data-fit]', 'fit', prefs.fit);
   for (const [id, key] of Object.entries(fields)) syncField(id, route[key]);
-  for (const [id, active] of [['ocr-only-btn', route.ocr], ['note-filter', route.note]]) {
+  const sourceLabel = sources.sync(total);
+  if (!filters.hidden && !facets && !pendingFacets) run(fetchFacets);
+  for (const [id, active] of [['ocr-only-btn', route.ocr === '1'], ['text-only-btn', route.ocr === 'text'], ['note-filter', route.note]]) {
     $(id).classList.toggle('active', Boolean(active));
     $(id).setAttribute('aria-pressed', String(Boolean(active)));
   }
   $('sort-dir-btn').textContent = route.order === 'desc' ? '↓ 逆序' : '↑ 顺序';
   const parts = [
-    route.q && '“' + route.q + '”', types[route.type], route.ocr && '有文字线索',
-    route.app, route.camera, route.place && (prefs.shield ? '地点已遮挡' : route.place),
+    route.q && '“' + route.q + '”', types[route.type], route.ocr && (route.ocr === 'text' ? '含文字' : '文字可能敏感'),
+    route.judgment && $('judgment').selectedOptions[0]?.textContent,
+    sourceLabel, route.camera, route.place && (prefs.shield ? '地点已遮挡' : route.place),
     route.gps && (route.gps === '1' ? '有定位' : '无定位'), route.month,
     route.note && '有备注', colors[route.color]?.[1]
   ].filter(Boolean);
@@ -174,8 +163,6 @@ export function syncDock(total = null) {
   $('filter-badge').hidden = !parts.length;
   $('active-query-pill').hidden = !parts.length;
   $('active-query-label').textContent = [...parts, total == null ? '' : total + ' 张'].filter(Boolean).join(' · ');
-  rail[0].classList.toggle('active-filter', Boolean(route.q));
-  rail[1].classList.toggle('active-filter', parts.length > Number(Boolean(route.q)));
 }
 
 export function syncDockPrivacy(total) {
@@ -184,21 +171,23 @@ export function syncDockPrivacy(total) {
 }
 
 export function initDock() {
-  const trigger = $('float-trigger');
-  trigger.addEventListener('click', () => setStrip());
-  column.addEventListener('mouseenter', () => {
-    clearTimeout(closeTimer);
-    column.classList.add('expanded');
-    trigger.setAttribute('aria-expanded', 'true');
-  });
-  column.addEventListener('mouseleave', scheduleClose);
-  column.querySelector('.overlay-trigger').addEventListener('mouseenter', () => setStrip());
-  column.addEventListener('focusout', scheduleClose);
-  rail.forEach((item) => {
-    item.querySelector('.flyout-strip').inert = true;
-    item.addEventListener('mouseenter', () => setStrip(item.dataset.flyout));
-    item.querySelector('.rail-btn').addEventListener('click', () => setStrip(item.dataset.flyout));
-  });
+  toggle('button[data-workspace]', 'workspace', prefs.workspace);
+  openPanel(prefs.workspace === 'organize' ? 'filters' : null);
+  for (const control of document.querySelectorAll('button[data-workspace]')) {
+    control.addEventListener('click', () => {
+      const mode = control.dataset.workspace;
+      setPreference('workspace', mode);
+      $('sidebar').scrollTop = 0;
+      toggle('button[data-workspace]', 'workspace', mode);
+      if (mode === 'organize') expandTools();
+      openPanel(mode === 'organize' ? 'filters' : null);
+      if (route.view !== 'gallery') navigate({ view: 'gallery' }, { clean: true });
+    });
+  }
+  $('expand-tools').addEventListener('click', () => { expandTools(); openPanel('filters'); });
+  $('float-trigger').addEventListener('click', () => openPanel(filters.hidden ? 'filters' : null));
+  $('view-trigger').addEventListener('click', () => openPanel(view.hidden ? 'view' : null));
+  sources.init(() => run(fetchFacets));
   search.addEventListener('compositionstart', stopPendingSearch);
   search.addEventListener('compositionend', scheduleSearch);
   search.addEventListener('input', scheduleSearch);
@@ -227,18 +216,12 @@ export function initDock() {
     dot.setAttribute('aria-label', label);
     return dot;
   }));
-  $('ocr-only-btn').addEventListener('click', () => patch({ ocr: route.ocr ? '' : '1' }));
+  for (const [id, value] of [['text-only-btn', 'text'], ['ocr-only-btn', '1']]) {
+    $(id).addEventListener('click', () => patch({ ocr: route.ocr === value ? '' : value }));
+  }
   $('note-filter').addEventListener('click', () => patch({ note: route.note ? '' : '1' }));
-  $('more-filters').addEventListener('click', () => {
-    showMore(options.hidden);
-    if (options.hidden) scheduleClose();
-  });
-  document.addEventListener('pointerdown', (event) => {
-    if (options.hidden || options.contains(event.target) || event.target.closest('[data-flyout="filter"]')) return;
-    closeDock();
-  });
   $('sort-dir-btn').addEventListener('click', () => patch({ order: route.order === 'desc' ? 'asc' : 'desc' }));
-  $('active-query-edit').addEventListener('click', () => route.q ? focusSearch() : setStrip('filter'));
+  $('active-query-edit').addEventListener('click', () => route.q ? focusSearch() : openPanel('filters'));
   for (const id of ['clear-filters', 'active-query-clear']) $(id).addEventListener('click', () => {
     stopPendingSearch();
     search.value = '';

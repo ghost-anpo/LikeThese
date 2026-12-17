@@ -100,7 +100,7 @@ class GalleryQueries:
                   {active_only if active_images else include_archived}
                 GROUP BY s.sha256
             )
-            {self._GALLERY_CARD_ROWS}
+            {self._gallery_card_rows()}
             """,
             [*shas, source_id, source_id],
         ).fetchall()
@@ -276,8 +276,8 @@ class GalleryQueries:
         classification: str = "all", hide_unanalyzed: bool = False, has_note: bool = False,
         date_source: str = "metadata", date_year: str = "", date_month: str = "",
         date_day: str = "", date_unknown: bool = False, color: str = "",
-        location: str = "", camera: str = "", has_gps: str = "", source_app: str = "",
-        nsfw_level: str = "", person_id: str = "", cross_filter: str = "",
+        location: str = "", camera: str = "", has_gps: str = "", source_app: str | tuple[str, ...] = "",
+        judgment: str = "", nsfw_level: str = "", person_id: str = "", cross_filter: str = "",
         space: str = "all", cursor: str | None = None, *,
         dates: str = "", category: str = "", covers: bool = True, visual_rating: bool = False,
         matching_shas: bool = False, ranked: dict[str, dict[str, Any]] | None = None,
@@ -352,6 +352,8 @@ class GalleryQueries:
             if media_kind:
                 conditions.append("a.media_kind = ?")
                 parameters.append(media_kind)
+            if judgment:
+                conditions.append(multimodel_insights.judgment_sql(judgment, "a"))
             if ocr_only:
                 conditions.append(multimodel_insights.ocr_privacy_sql("a"))
             if category:
@@ -401,9 +403,9 @@ class GalleryQueries:
             if source_app:
                 conditions.append(
                     "EXISTS (SELECT 1 FROM asset_metadata am WHERE am.source_id = a.source_id "
-                    "AND am.sha256 = a.sha256 AND am.source_app = ?)"
+                    "AND am.sha256 = a.sha256 AND am.source_app IN (SELECT value FROM json_each(?)))"
                 )
-                parameters.append(source_app)
+                parameters.append(json.dumps([source_app] if isinstance(source_app, str) else source_app))
             if has_gps == "1":
                 conditions.append(
                     "EXISTS (SELECT 1 FROM asset_metadata am WHERE am.source_id = a.source_id "
@@ -706,7 +708,7 @@ class GalleryQueries:
                 SELECT c.*, {sort_key} AS gallery_sort_key {count_sql}
                 {self._GALLERY_JOINS} WHERE {page_where} ORDER BY {order_by} LIMIT ? OFFSET ?
             ) """
-            card_sql = self._GALLERY_CARD_ROWS.replace("FROM content c", "FROM page c").replace(
+            card_sql = self._gallery_card_rows().replace("FROM content c", "FROM page c").replace(
                 "SELECT a.*", "SELECT c.gallery_sort_key" + (", c.matches" if count_sql else "") + ", a.*", 1)
             rows = connection.execute(
                 page_sql + card_sql + f" ORDER BY c.gallery_sort_key {direction}, c.sha256 ASC",

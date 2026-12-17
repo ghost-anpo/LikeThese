@@ -154,6 +154,53 @@ class ReviewLibraryMaintenanceTests(unittest.TestCase):
                     stop.assert_called_once()
                 cancel.assert_not_called()
 
+    def test_folder_move_scoped_preview_conflict_and_restore(self):
+        child = self.photos / "phone"
+        child.mkdir()
+        duplicate = child / "same.png"
+        shutil.copy2(self.file_a, duplicate)
+        self.scan(self.photos, "first")
+        target = self.root / "exports" / "outside"
+        body = {"target": str(target), "rating": "all", "sha256s": [self.sha_a]}
+        before = self.request("/api/libraries")["libraries"]
+        def move(step, status=200):
+            return self.request("/api/folder-move/" + step, body, status=status, subScope="phone")
+        plan = move("preview")
+        self.assertEqual(plan["ready"], 1)
+        self.assertFalse(target.exists())
+        body.update(planId=plan["planId"], confirm=True)
+        target.mkdir(parents=True)
+        output = target / duplicate.name
+        output.write_bytes(b"unrelated")
+        move("execute", 400)
+        self.assertEqual(output.read_bytes(), b"unrelated")
+        self.assertTrue(duplicate.exists())
+        output.unlink()
+        result = move("execute")
+        self.assertFalse(duplicate.exists())
+        self.assertTrue(self.file_a.exists())
+        self.assertEqual(catalog.hash_file(output), self.sha_a)
+        self.assertEqual(len(self.request("/api/libraries")["libraries"]), len(before))
+        self.request("/api/trash/restore", {"ids": result["trashIds"]}, subScope="phone")
+        self.assertEqual(catalog.hash_file(duplicate), self.sha_a)
+        self.assertEqual(catalog.hash_file(output), self.sha_a)
+
+    def test_single_file_trash_undo_and_duplicate_confirmation(self):
+        moved = self.request("/api/trash/move-single", {"sha256": self.sha_a})
+        self.assertFalse(self.file_a.exists())
+        self.assertEqual(len(moved["trashIds"]), 1)
+        self.request("/api/trash/restore", {"ids": moved["trashIds"]})
+        self.assertEqual(catalog.hash_file(self.file_a), self.sha_a)
+        duplicate = self.photos / "copy.png"
+        shutil.copy2(self.file_a, duplicate)
+        self.scan(self.photos, "first")
+        self.assertEqual(self.request("/api/trash/move-single", {"sha256": self.sha_a}), {"confirmFiles": 2})
+        self.assertTrue(duplicate.exists() and self.file_a.exists())
+        moved = self.request("/api/trash/move-single", {"sha256": self.sha_a, "confirmFiles": 2})
+        self.assertEqual(len(moved["trashIds"]), 2)
+        self.request("/api/trash/restore", {"ids": moved["trashIds"]})
+        self.assertTrue(duplicate.exists() and self.file_a.exists())
+
     def test_trash_move_rescan_restore_and_empty(self):
         second = self.add_second(activate=False)
         duplicate = self.photos / "copy.png"
@@ -184,11 +231,28 @@ class ReviewLibraryMaintenanceTests(unittest.TestCase):
         self.assertEqual(catalog.hash_file(duplicate), self.sha_a)
         self.assertEqual(self.gallery(), {self.sha_a})
         self.request("/api/trash/move", {"sha256s": [self.sha_a]})
-        self.request("/api/trash/empty", {"all": True}, status=400)
-        self.assertEqual(self.request("/api/trash/empty", {"all": True, "confirm": True})["updated"], 2)
+        snapshot = self.request("/api/trash")["emptySnapshot"]
+        self.request("/api/trash/empty", {"emptySnapshot": snapshot}, status=400)
+        self.assertEqual(self.request("/api/trash/empty", {"emptySnapshot": snapshot, "confirm": True})["updated"], 2)
         self.assertEqual(self.request("/api/trash")["items"], [])
         self.assertEqual(list(self.trash.rglob("*.png")), [])
         self.assertTrue(self.file_b.exists())
+
+    def test_empty_trash_cannot_expand_after_confirmation_opens(self):
+        other = self.photos / "other.png"
+        shutil.copy2(self.file_b, other)
+        self.scan(self.photos, "first")
+        first = self.request("/api/trash/move", {"sha256": self.sha_a})
+        snapshot = self.request("/api/trash")["emptySnapshot"]
+        second = self.request("/api/trash/move", {"sha256": self.sha_b})
+        self.request("/api/trash/empty", {"all": True, "confirm": True}, status=400)
+        self.request("/api/trash/empty", {"emptySnapshot": snapshot, "confirm": True}, status=400)
+        self.request("/api/trash/restore", {"ids": first["trashIds"]})
+        # Same count, different content.
+        self.request("/api/trash/empty", {"emptySnapshot": snapshot, "confirm": True}, status=400)
+        self.request("/api/trash/restore", {"ids": second["trashIds"]})
+        self.assertEqual(other.read_bytes(), self.file_b.read_bytes())
+        self.assertEqual(catalog.hash_file(self.file_a), self.sha_a)
 
     def test_verify_content_catches_same_size_and_time(self):
         stamp = self.file_a.stat()

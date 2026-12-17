@@ -1,3 +1,4 @@
+import { beginAction, stopUndo, undoButton } from './undo.js';
 import { api, mediaURL, url } from './api.js';
 import { $, button, node, protectedItem, run, toast } from './dom.js';
 import { refreshLibraries } from './libraries.js';
@@ -45,8 +46,12 @@ function group(title, ...children) {
   return element;
 }
 
-function notifyChanged() {
-  transferChanges.dispatchEvent(new Event('changed'));
+function notifyChanged(batch) {
+  const query = new URLSearchParams(location.search);
+  const sameSource = batch && query.get('library') === String(batch.from_source_id) &&
+    (query.get('sub') || '') === batch.from_scope;
+  const removed = sameSource && moved(batch) === batch.items.length ? batch.items.map(item => item.sha256) : null;
+  transferChanges.dispatchEvent(new CustomEvent('changed', { detail: { removed } }));
 }
 
 async function monitor(batch, changed = () => {}) {
@@ -59,7 +64,8 @@ async function monitor(batch, changed = () => {}) {
   return batch;
 }
 
-async function undo(batch, itemId) {
+async function undo(batch, itemId, fromShortcut = false) {
+  if (!fromShortcut) stopUndo('请在操作历史中核对最近的移动');
   const updated = await monitor(await post(endpoint(batch.id, 'revert'), { itemId }));
   notifyChanged();
   if (updated.job?.status === 'failed') {
@@ -69,12 +75,13 @@ async function undo(batch, itemId) {
   toast(itemId === undefined ? '这批移动已撤回' : '这项移动已撤回');
 }
 
-function completion(batch) {
+function completion(batch, entry) {
   const failed = batch.states.failed || 0;
   const text = (moved(batch) ? '已移动 ' + number(moved(batch)) + ' 项到 ' + batch.targetDisplay : '这批图片没有移走') +
     (failed ? ' · ' + number(failed) + ' 张没移动' : '');
-  notifyChanged();
-  toast(text, moved(batch) ? { label: '撤回', operation: () => undo(batch) } : undefined);
+  notifyChanged(batch);
+  if (moved(batch)) entry.undo = () => undo(batch, undefined, true);
+  toast(text, entry.undo ? undoButton(entry) : undefined);
 }
 
 function batchProgress(batch) {
@@ -137,12 +144,12 @@ function interrupted(batch) {
   dialog.oncancel = null;
 }
 
-async function follow(batch) {
+async function follow(batch, entry = beginAction('请在操作历史中查看这批移动')) {
   try {
     const finished = await monitor(batch, batchProgress(batch));
     if (finished.status === 'done') {
       dialog.close();
-      completion(finished);
+      completion(finished, entry);
     } else {
       interrupted(finished);
       if (finished.job?.status === 'failed') toast('移动暂停了，请检查图库后再继续');
@@ -154,7 +161,8 @@ async function follow(batch) {
 }
 
 async function start(batch, remember = false, retryFailed = false) {
-  await follow(await post(endpoint(batch.id, 'run'), { remember, retryFailed }));
+  const entry = beginAction('请在操作历史中查看这批移动');
+  await follow(await post(endpoint(batch.id, 'run'), { remember, retryFailed }), entry);
 }
 
 function previewDetails(batch) {
@@ -317,15 +325,16 @@ async function configure(context, libraries) {
       buttons();
     }
   }, true);
-  footer.append(action('取消', () => dialog.close()), preview, confirmMove);
+  preview.classList.add('plan-preview');
+  footer.append(preview, action('取消', () => dialog.close()), confirmMove);
   form.addEventListener('submit', (event) => { event.preventDefault(); if (!preview.disabled) run(generate); });
 
   function buttons() {
     const planned = batch?.items.length - (batch?.actions.conflict || 0);
     form.inert = busy;
     add.inert = busy;
-    preview.disabled = busy || !target.value || (create.input.checked && !folderName.value.trim());
-    preview.hidden = form.hidden || Boolean(batch);
+    preview.disabled = busy || Boolean(batch) || !target.value || (create.input.checked && !folderName.value.trim());
+    preview.hidden = form.hidden;
     confirmMove.hidden = !batch;
     confirmMove.disabled = busy || !planned;
     confirmMove.textContent = '移动 ' + number(planned) + ' 张';

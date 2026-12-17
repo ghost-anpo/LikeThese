@@ -120,7 +120,7 @@ function output() {
   for (const control of controls) control.addEventListener('input', invalidate);
   card.append(line(field('选择来源', mode), field('目标目录', target)),
     filters,
-    note('导出保留原文件中的拍摄时间、GPS 坐标等信息。隐私遮挡只影响显示。'),
+    note('导出保留原文件中的拍摄时间、GPS 坐标等信息。展示保护只影响显示。'),
     line(preview, execute), result);
   root.append(card);
   invalidate();

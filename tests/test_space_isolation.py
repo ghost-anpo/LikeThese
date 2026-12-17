@@ -221,6 +221,24 @@ class SpaceIsolationTests(unittest.TestCase):
         self.assertEqual([(item["sha256"], item["visualRating"], item["ocrPrivacy"]) for item in ocr],
                          [(text, "safe", True)])
         self.assertEqual(result("private", "&ocrPrivacyOnly=1"), [])
+
+        # Text presence, OCR warnings and visual ratings are independent, including
+        # when multiple source apps feed the select-all and calendar queries.
+        for sha, app in [(text, "QQ"), (clean, "X"), (high_blue, "X"), (marqo, "Other")]:
+            self.db.execute("UPDATE asset_metadata SET source_app=? WHERE sha256=?", (app, sha))
+            if sha != text:
+                self.analysis(sha, "text_safety_ocr")
+                self.db.execute("UPDATE specialized_analysis SET result_json=? WHERE sha256=? "
+                                "AND analysis_kind='text_safety_ocr'",
+                                (json.dumps({"ocrStats": {"characterCount": 4}}), sha))
+        self.db.commit()
+        apps = "&sourceApps=%5B%22QQ%22%2C%22X%22%5D"
+        query = apps + "&crossFilter=has_ocr_text"
+        self.assertEqual({item["sha256"] for item in result("safe", query)}, {clean})
+        self.assertEqual({item["sha256"] for item in result("all", query)}, {clean, high_blue})
+        self.assertEqual({item["sha256"] for item in result("safe", apps + "&ocrPrivacyOnly=1")}, {text})
+        self.assertEqual(self.request("/api/gallery?overview=1&classification=all&rating=safe" + query)["sha256s"], [clean])
+        self.assertEqual(self.request("/api/gallery/dates?rating=safe" + query)["months"][0]["count"], 1)
         # 默认隐私: pictures not rated yet count as private.
         unrated = {clean, text, marqo}
         self.app.set_unrated("private")
@@ -228,6 +246,11 @@ class SpaceIsolationTests(unittest.TestCase):
             self.assertEqual({item["sha256"] for item in result("safe")}, {forced_safe})
             self.assertEqual({item["sha256"] for item in result("mild")}, {forced_safe, mild, wd_mild})
             self.assertEqual({item["sha256"] for item in result("private")}, private | unrated)
+            self.assertEqual({item["sha256"] for item in result("all") if item["visualRating"] == "private"},
+                             private | unrated)
+            for kind, expected in [("model", {high_blue, high_wd}), ("manual", {forced_private}), ("unrated", unrated)]:
+                self.assertEqual({item["sha256"] for item in result("private", "&judgment=" + kind)}, expected)
+            self.assertEqual(result("safe", "&judgment=model"), [])
         finally:
             self.app.set_unrated("visible")
         dates = self.request("/api/gallery/dates?rating=mild&ocrPrivacyOnly=1")

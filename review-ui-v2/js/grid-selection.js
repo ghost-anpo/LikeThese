@@ -38,7 +38,7 @@ export function selectionLayer(canvas, cards, options) {
     if (y >= 0 && y + h <= canvas.height) {
       ctx.drawImage(canvas, x, y, w, h, x + pad, y + pad, innerW, innerH);
     } else ctx.clearRect(x + pad, y + pad, innerW, innerH);
-    ctx.fillStyle = 'rgba(0,0,0,.36)';
+    ctx.fillStyle = 'rgba(0,0,0,.16)';
     ctx.fillRect(x + pad, y + pad, innerW, innerH);
   }
 

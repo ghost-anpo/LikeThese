@@ -117,7 +117,7 @@ class ReviewGallery:
                 "evidence_tag": "evidenceTag", "artwork_presence": "artworkPresence",
                 "manual_artwork": "manualArtwork", "date_year": "dateYear", "date_month": "dateMonth",
                 "date_day": "dateDay", "color": "color", "location": "location", "camera": "camera",
-                "has_gps": "hasGps", "source_app": "sourceApp", "nsfw_level": "nsfwLevel",
+                "judgment": "judgment", "has_gps": "hasGps", "source_app": "sourceApp", "nsfw_level": "nsfwLevel",
                 "person_id": "personId", "cross_filter": "crossFilter", "media_kind": "mediaKind", "category": "albumCategory", "album_location": "albumLocation",
             }.items()
         }
@@ -127,6 +127,12 @@ class ReviewGallery:
                 "date_unknown": "dateUnknown", "ocr_only": "ocrPrivacyOnly", "sort_ranked": "sortRanked", "omit_screenshots": "omitScreenshots",
             }.items()
         })
+        if value("sourceApps"):
+            apps = json.loads(value("sourceApps"))
+            if (not isinstance(apps, list) or not apps or filters["source_app"]
+                    or not all(isinstance(app, str) and app.strip() for app in apps)):
+                raise ValueError("来源应用列表无效")
+            filters["source_app"] = tuple(dict.fromkeys(apps))
         page_size = min(max(int(value("limit") or value("pageSize") or "60"), 1), 200)
         offset = int(value("offset") or "0")
         if not value("offset") and value("page"):

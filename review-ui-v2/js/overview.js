@@ -4,6 +4,7 @@ import { api, apiBytes, cancel, latest, mediaURL, thumbnail, url } from './api.j
 import { $, button, node, protectedItem } from './dom.js';
 import { bindRightWheel } from './context-menu.js';
 import { selectionLayer } from './grid-selection.js';
+import { selectedOverview } from './gallery-selection.js';
 import { gridCache } from './grid-cache.js';
 import { zoomGuide, stamp } from './zoom-guide.js';
 import { gridRequests } from './grid-requests.js';
@@ -33,6 +34,7 @@ let frame = 0;
 let partialFrame = 0;
 const dirty = new Set();
 let hovered = -1;
+let focusPhoto;
 let outline;
 let active = false;
 let version = 0;
@@ -44,6 +46,7 @@ let layer;
 let previousWidth;
 let radius;
 const mounted = new Map();
+const cardDetails = new WeakMap();
 let wheelSteps = 0;
 let wheelPoint;
 let zoomAnchor;
@@ -102,6 +105,8 @@ function mount() {
   root.setAttribute('aria-label', '图库');
   stage = node('div', 'overview-stage');
   canvas = node('canvas', 'overview-canvas');
+  canvas.tabIndex = -1;
+  canvas.addEventListener('blur', () => { focusPhoto = undefined; });
   context = canvas.getContext('2d', { alpha: false });
   hud = node('div', 'overview-hud');
   shapeButtons = [['square', '方形'], ['wide', '4:3']].map(([value, label]) => {
@@ -139,7 +144,8 @@ function mount() {
   });
   window.addEventListener('blur', guide.hide);
   const bar = node('div', 'zoom-bar');
-  bar.append(monthLabel, hud);
+  $('float-dock').querySelector('.gallery-tools').prepend(monthLabel);
+  bar.append(hud);
   $('photo-canvas').prepend(bar);
   hud.hidden = monthLabel.hidden = true;
   root.append(stage);
@@ -364,7 +370,7 @@ function captions(box, first, last, offset) {
   const start = first * box.columns;
   const end = Math.min(data.count, (last + 1) * box.columns);
   for (const [i, element] of mounted) {
-    if (!readable || i < start || i >= end) {
+    if (!readable || i < start || i >= end || data.concealed.has(i)) {
       element.remove();
       mounted.delete(i);
     }
@@ -372,14 +378,21 @@ function captions(box, first, last, offset) {
   if (!readable) return;
   if (!settleTimer) options.loadDetails(start, end);
   for (let i = start; i < end; i++) {
+    if (data.concealed.has(i)) continue;
     let element = mounted.get(i);
+    const item = options.detail(i);
+    if (element && item && item !== cardDetails.get(element)) {
+      element.remove();
+      mounted.delete(i);
+      element = null;
+    }
     if (!element) {
-      const item = options.detail(i);
       if (!item) continue;
       const sensitive = protectedItem(item);
       if (sensitive) data.hidden[i] = 1;
       if (prefs.shield && data.hidden[i] && !sensitive) continue;
       element = options.card(item);
+      cardDetails.set(element, item);
       if (route.focus === item.sha256) element.classList.add('flash');
       mounted.set(i, element);
       layer.append(element);
@@ -389,6 +402,9 @@ function captions(box, first, last, offset) {
     element.style.transform = 'translate(' + x + 'px,' + y + 'px)';
     element.style.width = box.tileWidth + 'px';
     element.style.height = box.tileHeight + 'px';
+    if (focusPhoto === data.shas[i] && document.activeElement === canvas) {
+      element.focus({ preventScroll: true });
+    }
   }
 }
 
@@ -425,7 +441,7 @@ function draw() {
   showMonth(month, endMonth);
   const seamless = level > gridLevel;
   const dense = box.tileWidth < 74;
-  const pad = !dense ? Math.max(1, Math.round(Math.min(7, box.tileWidth * .025) * scale)) : 0;
+  const pad = !dense ? Math.max(1, Math.round(Math.min(3, box.tileWidth * .025) * scale)) : 0;
   layer.classList.toggle('seamless', seamless);
   layer.style.setProperty('--selection-pad', pad / scale + 'px');
   captions(box, first, last, offset);
@@ -447,7 +463,7 @@ function draw() {
   const rounded = !seamless && radius && box.tileWidth >= 108;
 
   function image(index, left, top, wide, tall, request) {
-    if (!(shield && data.hidden[index])) {
+    if (!data.concealed.has(index) && !(shield && data.hidden[index])) {
       if (size !== 's') {
         const sha = data.shas[index];
         if (size === 'xl') {
@@ -486,7 +502,7 @@ function draw() {
         }
       }
     }
-    context.fillStyle = shield && data.hidden[index] ? '#34343a' : fills[index];
+    context.fillStyle = data.concealed.has(index) || (shield && data.hidden[index]) ? '#34343a' : fills[index];
     context.fillRect(left, top, wide, tall);
     return 0;
   }
@@ -494,7 +510,7 @@ function draw() {
   function cell(i, col, y, h, request) {
     const x = lefts[col], w = lefts[col + 1] - gap - x;
     quality[i - start] = image(i, x, y, w, h, request);
-    if (dates && !mounted.has(i) && data.months[i] && !(shield && data.hidden[i])) {
+    if (dates && !mounted.has(i) && data.months[i] && !data.concealed.has(i) && !(shield && data.hidden[i])) {
       context.fillStyle = 'rgba(0,0,0,.45)';
       context.fillRect(x, y + h - 18 * scale, w, 18 * scale);
       context.fillStyle = '#fff';
@@ -568,7 +584,7 @@ function indexAt({ clientX, clientY }) {
   if (row < 0 || column < 0 || column >= box.columns || x - column * (box.tileWidth + box.gap) > box.tileWidth) return -1;
   if (y - row * box.rowHeight > box.tileHeight) return -1;
   const index = row * box.columns + column;
-  return index < data.count ? index : -1;
+  return index < data.count && !data.concealed.has(index) ? index : -1;
 }
 
 function movedFromAnchor(event) {
@@ -668,7 +684,7 @@ function changeZoom(step, event) {
   settle();
   zoomTo(next, event);
   hud.hidden = level === gridLevel;
-  if (level === gridLevel && prefs.justified && prefs.fit !== 'cover') options.toJustified(currentAnchor());
+  if (!options.reviewing() && level === gridLevel && prefs.justified && prefs.fit !== 'cover') options.toJustified(currentAnchor());
 }
 
 let lastWheel = 0;
@@ -692,7 +708,7 @@ function setShape(next) {
   shape = next;
   writePref('overview-shape', shape);
   requests.reset();
-  bitmaps.clear(true);
+  bitmaps.clear(cache => cache === thumbs);
   buildPlaces();
   resizeGrid(anchor);
 }
@@ -725,6 +741,81 @@ export function initOverview(config) {
 
 export function inCollection() { return active; }
 
+export function gridIndex(sha) {
+  return data.index.get(sha);
+}
+
+export function updateGridCard(i, item) {
+  data.hidden[i] = Number(protectedItem(item));
+  data.concealed.delete(i);
+}
+
+// Compact in display order. Sheet slots belong to assets, not display positions.
+export function removeGridItems(removed) {
+  discardPartial();
+  painted = null;
+  hovered = -1;
+  const { shas, months, tiles, hidden, index, concealed } = data;
+  let next = 0;
+  for (let i = 0; i < data.count; i++) {
+    const sha = shas[i];
+    if (removed.has(sha)) {
+      index.delete(sha);
+      mounted.get(i)?.remove();
+      mounted.delete(i);
+      concealed.delete(i);
+      continue;
+    }
+    if (next !== i) {
+      index.set(sha, next);
+      shas[next] = sha;
+      months[next] = months[i];
+      tiles[next] = tiles[i];
+      hidden[next] = hidden[i];
+      fills[next] = fills[i];
+      if (concealed.delete(i)) concealed.add(next);
+      if (mounted.has(i)) {
+        mounted.set(next, mounted.get(i));
+        mounted.delete(i);
+      }
+    }
+    next++;
+  }
+  data.count = shas.length = months.length = fills.length = next;
+  if (!next) return hideOverview();
+  buildPlaces();
+  resize();
+}
+
+export function concealGridItems(shas) {
+  for (const sha of shas) {
+    const i = data.index.get(sha);
+    if (i != null) data.concealed.add(i);
+  }
+  cancelAnimationFrame(frame);
+  draw();
+}
+
+export function locateGridPhoto(sha) {
+  const index = data.index.get(sha);
+  if (index == null || data.concealed.has(index)) return;
+  const box = layout();
+  const midRow = (Math.floor(index / box.columns) + .5) * box.rowHeight;
+  scroller.scrollTop = root.offsetTop + Math.max(0, midRow - viewHeight() / 2);
+  const offset = offsetOf(box);
+  const x = index % box.columns * (box.tileWidth + box.gap) + box.tileWidth / 2;
+  const y = midRow - offset;
+  const rect = stage.getBoundingClientRect();
+  zoomAnchor = { index, within: .5, toolbar: true, top: scroller.scrollTop,
+    clientX: rect.left + x, clientY: rect.top + y };
+  guide.show(index, data.months[index], box, offset, x, y, false);
+  // The card may arrive later or be too small to have a DOM representation.
+  focusPhoto = sha;
+  canvas.focus({ preventScroll: true });
+  schedule();
+  settle();
+}
+
 export function currentAnchor() {
   if (!active) return null;
   const box = layout();
@@ -736,7 +827,7 @@ export function currentAnchor() {
 }
 
 function rememberGrid() {
-  if (active) rememberPosition(scroller.scrollTop, 1, 0, currentAnchor());
+  if (active && !options.reviewing()) rememberPosition(scroller.scrollTop, 1, 0, currentAnchor());
 }
 
 export function resizeGrid(anchor = currentAnchor()) {
@@ -768,11 +859,16 @@ export function refreshGridSelection(changed) {
 
 // Mouse events can jump over several small tiles between successive samples.
 export function gridStroke(from, event, paint) {
-  if (!painted || !root.contains(event.target)) return;
+  if (!painted) return;
+  const { rect } = painted;
   const dx = event.clientX - from.x, dy = event.clientY - from.y;
   const steps = Math.max(1, Math.ceil(2 * Math.hypot(dx, dy) / Math.max(1, painted.box.tileHeight)));
   for (let i = 1; i <= steps; i++) {
-    const index = indexAt({ clientX: from.x + dx * i / steps, clientY: from.y + dy * i / steps });
+    const clientX = from.x + dx * i / steps, clientY = from.y + dy * i / steps;
+    // A captured pointer can cross the toolbar or sidebar. Do not extrapolate
+    // the grid into off-screen rows.
+    if (clientX < rect.left || clientX >= rect.right || clientY < rect.top || clientY >= rect.bottom) continue;
+    const index = indexAt({ clientX, clientY });
     if (index >= 0) paint(data.shas[index]);
   }
 }
@@ -786,47 +882,72 @@ export function gridHit(event) {
 export function gridRanges(index = -1) {
   if (!active) return [];
   const box = layout();
-  const offset = offsetOf(box);
-  const rect = stage.getBoundingClientRect();
-  const viewport = scroller.getBoundingClientRect();
-  const top = offset + Math.max(0, viewport.top - rect.top);
-  const bottom = offset + Math.min(rect.height, viewport.bottom - rect.top);
-  const first = Math.floor((top + box.gap) / box.rowHeight) * box.columns;
-  const end = Math.ceil(bottom / box.rowHeight) * box.columns;
+  const first = Math.floor(offsetOf(box) / box.rowHeight) * box.columns;
   const month = data.months[index < 0 ? first : index];
-  const ranges = [['当前屏幕', data.shas.slice(first, end)]];
+  const ranges = [];
   if (month) ranges.push([month, data.shas.filter((_, i) => data.months[i] === month)]);
-  ranges.push(['全部结果', data.shas]);
+  ranges.push([options.reviewing() ? '这批照片' : '全部结果', data.shas.slice()]);
   return ranges;
 }
 
-export async function showGrid(position = {}) {
+export async function showGrid(position = {}, reviewKeys) {
   mount();
   const current = version;
-  const result = await latest('collection', signal => api(url('/api/gallery/overview', galleryParams()), { signal }));
-  if (!result || current !== version) return;
+  const filters = galleryParams();
+  const params = reviewKeys ? { rating: route.rating, classification: 'all', sort: filters.sort } : filters;
+  const full = await latest('collection', signal => api(url('/api/gallery/overview', params), { signal }));
+  if (!full || current !== version) return;
+  const result = reviewKeys ? selectedOverview(full, reviewKeys) : full;
   const scope = mediaURL('/api/overview', { rating: route.rating });
-  if (scope !== loadedScope || result.ratingVersion !== loadedRatingVersion) {
-    requests.reset();
-    bitmaps.clear();
-    loadedScope = scope;
-    loadedRatingVersion = result.ratingVersion;
-  }
-  if (!result.count) return [];
   const index = new Map();
   const hidden = new Uint8Array(result.count);
+  const sameScope = active && scope === loadedScope;
+  const staleSheets = new Set();
+  const sheetSize = SHEETS[shape][2] ** 2;
   result.shas.forEach((sha, i) => {
     index.set(sha, i);
     hidden[i] = result.protected[i] === '1';
+    if (sameScope && data.tiles[data.index.get(sha)] !== result.tiles[i]) {
+      staleSheets.add(Math.floor(result.tiles[i] / sheetSize));
+    }
   });
-  data = { count: result.count, shas: result.shas, months: result.months, tiles: Int32Array.from(result.tiles), hidden, index };
+  if (scope !== loadedScope || result.ratingVersion !== loadedRatingVersion) {
+    requests.reset();
+    // Individual bitmaps are content-addressed. Sheets are addressed by asset
+    // slot. Only draw current members, always applying the new protection bits.
+    bitmaps.clear((cache, key) => sameScope && (cache === sheets
+      ? !staleSheets.has(key) : index.has(key) && data.index.has(key)));
+    loadedScope = scope;
+    loadedRatingVersion = result.ratingVersion;
+  }
+  if (!result.count) {
+    if (active) hideOverview();
+    return [];
+  }
+  const scroll = active ? scroller.scrollTop : position.scroll;
+  const anchor = active ? { zoom: level - gridLevel }
+    : position.gridAnchor || (route.focus ? { sha: route.focus } : null);
+  if (active) {
+    discardPartial();
+    painted = null;
+    // Keep hit targets alive while the new detail pages are on their way.
+    const previous = [...mounted];
+    mounted.clear();
+    for (const [i, element] of previous) {
+      const next = index.get(data.shas[i]);
+      if (sameScope && next != null && data.hidden[i] === hidden[next] && !data.concealed.has(i)) {
+        mounted.set(next, element);
+      } else element.remove();
+    }
+  }
+  data = { count: result.count, shas: result.shas, months: result.months, tiles: Int32Array.from(result.tiles),
+    hidden, index, concealed: new Set() };
   fills = Array.from({ length: result.count }, (_, i) => '#' + result.colors.slice(i * 6, i * 6 + 6));
   buildPlaces();
   active = true;
   root.hidden = false;
-  const anchor = position.gridAnchor || (route.focus ? { sha: route.focus } : null);
   resizeGrid(anchor);
-  if (!data.index.has(anchor?.sha)) scroller.scrollTop = position.scroll || 0;
+  if (!data.index.has(anchor?.sha)) scroller.scrollTop = scroll || 0;
   return result.shas;
 }
 

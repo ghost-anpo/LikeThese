@@ -112,7 +112,6 @@ export function imageZoom(stage, label, fitButton, actualButton) {
     stage.classList.remove('panning');
   }
 
-  stage.addEventListener('wheel', wheel, { passive: false });
   stage.addEventListener('dblclick', (event) => {
     if (event.target !== picture || !picture.naturalWidth) return;
     if (!fitted) return fit();
@@ -140,7 +139,7 @@ export function imageZoom(stage, label, fitButton, actualButton) {
   }
 
   return {
-    fit, actual, step: factor => rescale(scale * factor),
+    fit, actual, wheel, step: factor => rescale(scale * factor),
     isFitted: () => fitted,
     snapshot() {
       if (pendingView) return pendingView;
@@ -170,8 +169,8 @@ export function imageZoom(stage, label, fitButton, actualButton) {
 }
 
 
-export function comparisonPlacement(width, height, viewWidth, viewHeight, zoom, centerX, centerY) {
-  const scale = Math.min(viewWidth / width, viewHeight / height, 1) * zoom;
+export function comparisonPlacement(width, height, viewWidth, viewHeight, zoom, centerX, centerY, original = false) {
+  const scale = original ? zoom : Math.min(viewWidth / width, viewHeight / height, 1) * zoom;
   const scaledWidth = width * scale;
   const scaledHeight = height * scale;
   const limitX = Math.max(0, (scaledWidth - viewWidth) / 2);

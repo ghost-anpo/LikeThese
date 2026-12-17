@@ -1,16 +1,17 @@
 const preferenceKey = 'image-library-v2-preferences';
-const ranges = { thumb: [140, 340], gap: [2, 20], radius: [0, 18], sidebar: [68, 300], hue: [0, 359], tolerance: [5, 60], minPurity: [0, 90] };
+const ranges = { thumb: [140, 340], gap: [2, 20], radius: [0, 18], sidebar: [68, 300], viewerTransparency: [0, 100], hue: [0, 359], tolerance: [5, 60], minPurity: [0, 90] };
 export const ratings = { safe: '安全', mild: '轻微', all: '全部', private: '私密' };
 export const types = { photo: '照片', screenshot: '截图', artwork: '绘画', video: '视频', 'no-screenshot': '排除截图' };
 
-const defaults = { theme: 'graphite', fit: 'smart', thumb: 210, gap: 8, radius: 10, sidebar: 212, shield: true, shieldStartup: 'on', justified: false, overlay: 'off', viewerDetails: true, customContext: true, rating: 'safe' };
-const filters = { q: '', mode: 'keyword', type: '', ocr: '', app: '', camera: '', place: '', gps: '', month: '', note: '', color: '' };
+const defaults = { workspace: 'browse', theme: 'graphite', fit: 'smart', thumb: 210, gap: 8, radius: 10, sidebar: 212, shield: true, shieldStartup: 'on', justified: false, overlay: 'off', viewerDetails: true, viewerTransparency: 16, customContext: true, rating: 'safe' };
+const filters = { q: '', mode: 'keyword', type: '', ocr: '', judgment: '', app: '', apps: '', camera: '', place: '', gps: '', month: '', note: '', color: '' };
 const routeDefaults = {
   view: 'gallery', spectrumMode: 'rainbow', hue: 35, tolerance: 20, minPurity: 0,
   spectrumType: 'all', spectrumSort: 'hue', task: '', browse: 'grid', sort: 'taken', order: 'desc', page: 1, ...filters,
   album: '', placeAlbum: '', media: '', collection: '', corrections: '', person: '', event: '', patternAlbum: '', patternView: '', pattern: '', withinPattern: '', excludePattern: '', patternMode: '', patternThreshold: '', title: '', period: '', focus: ''
 };
 const choices = {
+  workspace: ['browse', 'organize'], ocr: ['', '1', 'text'], judgment: ['', 'model', 'manual', 'unrated'],
   view: ['gallery', 'albums', 'people', 'review', 'spectrum', 'patterns', 'insights', 'output', 'tasks', 'trash'],
   patternView: ['', 'bands', 'review', 'top'], spectrumMode: ['hue', 'achromatic', 'rainbow'], spectrumType: ['all', 'photo', 'artwork', 'no-screenshot'],
   spectrumSort: ['match', 'purity', 'hue'], task: ['', 'color-spectrum', 'scan'],
@@ -20,6 +21,7 @@ const choices = {
 };
 
 function normalize(key, value, fallback) {
+  if (key === 'apps') return typeof value === 'string' ? value : fallback;
   if (choices[key]) return choices[key].includes(value) ? value : fallback;
   if (ranges[key]) {
     const [min, max] = ranges[key];
@@ -226,7 +228,8 @@ export function galleryParams(routeState = route) {
   return {
     rating: routeState.rating, classification: 'all', albumCategory: album, collectionId: collection, corrections: routeState.corrections,
     personId: person, eventId: event, ...patternParams(routeState), withinDate: period, sortRanked: 1, search: routeState.q, searchMode: routeState.mode,
-    ocrPrivacyOnly: routeState.ocr, sourceApp: routeState.app, camera: routeState.camera, location: routeState.place, albumLocation: routeState.placeAlbum,
+    ocrPrivacyOnly: routeState.ocr === '1' ? 1 : '', crossFilter: routeState.ocr === 'text' ? 'has_ocr_text' : '',
+    judgment: routeState.judgment, sourceApp: routeState.app, sourceApps: routeState.apps, camera: routeState.camera, location: routeState.place, albumLocation: routeState.placeAlbum,
     hasGps: routeState.gps, hasNote: routeState.note, color: routeState.color, dateYear: month.slice(0, 4), dateMonth: month.slice(5),
     sort: sort === 'name' ? 'path-' + order : sort + '_' + order
   };

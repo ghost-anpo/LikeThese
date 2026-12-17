@@ -668,6 +668,8 @@ class ReviewHttp:
                         sha256 = unquote(parsed.path[len("/sanitized/"):])
                         if not SHA256_RE.fullmatch(sha256):
                             raise ValueError("无效的图片标识")
+                        if v2_rating and not self.app.store.preview_in_scope(sha256, space):
+                            return self._error(HTTPStatus.NOT_FOUND, "当前范围中找不到这张图片")
                         fmt = (query.get("format") or ["png"])[0].strip().lower()
                         download = (query.get("download") or ["0"])[0] == "1"
                         payload, mime, filename = self.app.sanitized_image(
@@ -685,6 +687,8 @@ class ReviewHttp:
                         sha256 = unquote(parsed.path[len("/original/"):])
                         if not SHA256_RE.fullmatch(sha256):
                             raise ValueError("无效的原图标识")
+                        if v2_rating and not self.app.store.preview_in_scope(sha256, space):
+                            return self._error(HTTPStatus.NOT_FOUND, "当前范围中找不到这张图片")
                         original, content_type = self.app.original_image(
                             sha256, (query.get("refresh") or ["0"])[0] == "1"
                         )
@@ -878,7 +882,7 @@ class ReviewHttp:
                             path = application.trash.configure(self._body().get("path"))
                         self._json(HTTPStatus.OK, {"path": path})
                         return
-                    if parsed.path in {"/api/trash/move", "/api/trash/restore", "/api/trash/empty",
+                    if parsed.path in {"/api/trash/move", "/api/trash/move-single", "/api/trash/restore", "/api/trash/empty",
                                        "/api/trash/retry", "/api/assets/purge-db"}:
                         self._json(HTTPStatus.OK, self.app.asset_maintenance(parsed.path, self._body()))
                         return
@@ -954,6 +958,9 @@ class ReviewHttp:
                         self._json(HTTPStatus.OK, self.app.store.undo_last(
                             body.get("entries"), str(body.get("scope", ""))
                         ))
+                    elif parsed.path in {"/api/folder-move/preview", "/api/folder-move/execute"}:
+                        self._json(HTTPStatus.OK, self.app.folder_move(
+                            self._body(), execute=parsed.path.endswith("/execute")))
                     elif parsed.path == "/api/output/plan":
                         body = self._body()
                         self._json(HTTPStatus.OK, self.app.plan_output(

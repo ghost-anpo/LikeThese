@@ -630,7 +630,7 @@ class GalleryInsights:
                         if value and value.strip():
                             counter[value] += 1
                 return {
-                    key: [{field: value} for value, _ in counter.most_common()]
+                    key: [{field: value, "count": count} for value, count in counter.most_common()]
                     for key, field, counter in zip(
                         ("sourceApps", "cameras", "places"), ("sourceApp", "cameraModel", "locationLabel"), counts
                     )

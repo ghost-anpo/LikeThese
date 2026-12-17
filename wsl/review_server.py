@@ -108,31 +108,36 @@ class ReviewStore(
         LEFT JOIN asset_metadata am_sort
           ON am_sort.source_id = c.source_id AND am_sort.sha256 = c.sha256
     """
-    _GALLERY_CARD_ROWS = f"""
-        SELECT a.*, c.sha256 AS card_sha256, c.content_status, r.status AS human_status,
-          r.standard_json AS human_standard_json, r.updated_at AS human_updated_at,
-          ma.decision AS manual_artwork_decision,
-          ma.basis AS manual_artwork_basis,
-          ma.definition_version AS manual_artwork_definition_version,
-          ma.source_model AS manual_artwork_source_model,
-          ma.source_model_version AS manual_artwork_source_model_version,
-          ma.updated_at AS manual_artwork_updated_at,
-          mp.tag AS manual_privacy_tag,
-          CASE WHEN {_valid_taken_at("am_sort")} THEN am_sort.taken_at END AS gallery_taken_at,
-          {multimodel_insights.visual_risk_sql("c")} AS gallery_visual_risk,
-          {multimodel_insights.ocr_privacy_sql("c")} AS gallery_ocr_privacy,
-          am_sort.duration_seconds AS gallery_duration,
-          am_sort.width AS gallery_width, am_sort.height AS gallery_height,
-          am_sort.camera_model AS gallery_camera, am_sort.source_app AS gallery_app,
-          EXISTS (SELECT 1 FROM memory_notes n WHERE n.source_id = c.source_id
-                  AND n.sha256 = c.sha256 AND n.note <> '') AS gallery_has_note,
-          COALESCE(
-            c.active_paths,
-            (SELECT i.original_relative_path FROM archive_items i
-             WHERE i.source_id = c.source_id AND i.sha256 = c.sha256 AND i.state = 'archived'
-             ORDER BY i.id DESC LIMIT 1)
-          ) AS paths
-    """ + _GALLERY_JOINS
+
+    def _gallery_card_rows(self) -> str:
+        # The library's unrated preference and active raters are loaded after
+        # import and can change while the server is running.
+        return f"""
+            SELECT a.*, c.sha256 AS card_sha256, c.content_status, r.status AS human_status,
+              r.standard_json AS human_standard_json, r.updated_at AS human_updated_at,
+              ma.decision AS manual_artwork_decision,
+              ma.basis AS manual_artwork_basis,
+              ma.definition_version AS manual_artwork_definition_version,
+              ma.source_model AS manual_artwork_source_model,
+              ma.source_model_version AS manual_artwork_source_model_version,
+              ma.updated_at AS manual_artwork_updated_at,
+              mp.tag AS manual_privacy_tag,
+              CASE WHEN {self._valid_taken_at("am_sort")} THEN am_sort.taken_at END AS gallery_taken_at,
+              {multimodel_insights.visual_risk_sql("c")} AS gallery_visual_risk,
+              {multimodel_insights.ocr_privacy_sql("c")} AS gallery_ocr_privacy,
+              am_sort.duration_seconds AS gallery_duration,
+              am_sort.width AS gallery_width, am_sort.height AS gallery_height,
+              am_sort.camera_model AS gallery_camera, am_sort.source_app AS gallery_app,
+              EXISTS (SELECT 1 FROM memory_notes n WHERE n.source_id = c.source_id
+                      AND n.sha256 = c.sha256 AND n.note <> '') AS gallery_has_note,
+              COALESCE(
+                c.active_paths,
+                (SELECT i.original_relative_path FROM archive_items i
+                 WHERE i.source_id = c.source_id AND i.sha256 = c.sha256 AND i.state = 'archived'
+                 ORDER BY i.id DESC LIMIT 1)
+              ) AS paths
+        """ + self._GALLERY_JOINS
+
     _GALLERY_CONTENT_COLUMNS = """
         COALESCE(
           MIN(CASE WHEN classification_status = 'classified' THEN id END),
@@ -742,13 +747,16 @@ class ReviewApplication(
             if route == "/api/trash/empty":
                 if body.get("confirm") is not True:
                     raise ValueError("彻底删除须二次确认")
-                return self.trash.change(source_id, body.get("ids"), "emptying", all_items=body.get("all", False))
+                return self.trash.change(source_id, body.get("ids"), "emptying", empty_snapshot=body.get("emptySnapshot"))
             if route == "/api/trash/restore":
                 return self.trash.change(source_id, body.get("ids"), "restoring")
             if route == "/api/trash/retry":
                 return self.trash.recover(source_id)
-            shas = selected_hashes(body)
+            single = route == "/api/trash/move-single"
+            shas = selected_hashes(body, limit=1) if single else selected_hashes(body)
             reason = str(body.get("reason") or "工作台手动移入")[:250]
+            if single:
+                return self.trash.move(source_id, shas, reason, expected_files=body.get("confirmFiles") or 1)
             if route == "/api/trash/move":
                 return self.trash.move(source_id, shas, reason)
             if self.sub_scope:
